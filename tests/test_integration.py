@@ -14,6 +14,7 @@ import pytest
 
 from ffmpeg_service import (
     ExportResult,
+    build_cut_command,
     export_project,
     run_ffmpeg,
 )
@@ -73,6 +74,11 @@ class TestProbe:
         # 语言标签
         langs = {a.language for a in info.audio_streams}
         assert {"chi", "eng"} <= langs
+
+    def test_probe_keyframe_interval(self, src_a):
+        """src_a 为 -g 30 @30fps，关键帧间隔应约 1 秒（用于快速模式吸附提示）。"""
+        info = _media(src_a)
+        assert 800 <= info.keyframe_interval_ms <= 1300
 
     def test_probe_missing_file(self, tmp_path):
         from probe_service import ProbeError
@@ -188,6 +194,26 @@ class TestCompatExport:
         assert progress, "进度回调应至少触发一次"
         assert progress[0] >= 0.0
         assert progress[-1] >= 0.99
+
+    def test_odd_target_is_evened_and_encodes(self, src_b, tmp_path):
+        """回归：兼容模式目标宽高为奇数时必须先取偶。
+
+        未取偶时 scale 的 SAR 舍入会让输出比 pad 目标大 1 像素，
+        ffmpeg 直接报 "Padded dimensions cannot be smaller than input dimensions"，
+        整个导出失败。这里用真实 ffmpeg 跑一遍确认修复有效。
+        """
+        media = probe_media(src_b)
+        out = str(tmp_path / "odd_target.mp4")
+        cmd = build_cut_command(src_b, 0.0, 1.0, out, ExportMode.COMPAT, media,
+                                target_width=853, target_height=481)
+        vf = cmd[cmd.index("-vf") + 1]
+        assert "scale=854:482" in vf and "pad=854:482" in vf, vf
+        code, cancelled = run_ffmpeg(cmd, 1_000, threading.Event(),
+                                    lambda p: None, lambda t: None)
+        assert not cancelled and code == 0, "奇数目标未取偶时 ffmpeg 会失败"
+        info = probe_media(out)
+        assert info.width % 2 == 0 and info.height % 2 == 0
+        assert (info.width, info.height) == (854, 482)
 
 
 # ---------------------------------------------------------------------------

@@ -81,6 +81,10 @@ VIDEO_FILTER = (
 
 _QTIME_BASE = QTime(0, 0, 0)
 
+# QTime 表示"时刻"而非"时长"，超过 24 小时会回绕（addMSecs(25h) 回读只有 1h）。
+# 超长视频（长录屏 / 监控录像）的入点/出点只能钳制在这个上限内并给出提示。
+MAX_QTIME_MS = 24 * 3600_000 - 1
+
 # 视为“未自定义”的默认输出文件名
 DEFAULT_OUTPUT_NAME = "output.mp4"
 OUTPUT_SUFFIX = "_拼接"
@@ -151,6 +155,8 @@ class MainWindow(QMainWindow):
         # 用户是否手动改过输出目录/文件名（手动后不再自动覆盖）
         self._output_dir_touched = False
         self._output_name_touched = False
+        # 用户是否手动改过当前源的入点/出点（改过则不再被自动重置覆盖）
+        self._marks_user_set = False
 
         # ---- 播放器 ----
         self.player = QMediaPlayer(self)
@@ -256,7 +262,10 @@ class MainWindow(QMainWindow):
         glay.setSpacing(6)
 
         self.cmb_source = QComboBox()
-        self.cmb_source.currentIndexChanged.connect(self._on_source_changed)
+        # 切换源时重置入点/出点；探测完成回调里则不重置，避免冲掉用户已打好的点
+        self.cmb_source.currentIndexChanged.connect(
+            lambda _idx: self._on_source_changed(reset_marks=True)
+        )
         glay.addWidget(self.cmb_source)
 
         src_actions = QHBoxLayout()
@@ -377,6 +386,9 @@ class MainWindow(QMainWindow):
         self.te_out.setDisplayFormat("HH:mm:ss.zzz")
         self.te_out.setTime(ms_to_qtime(1000))
         self.te_out.setButtonSymbols(QTimeEdit.ButtonSymbols.NoButtons)
+        # 用户手动改过入点/出点后，源探测完成不再覆盖这两个值
+        self.te_in.editingFinished.connect(self._on_marks_edited)
+        self.te_out.editingFinished.connect(self._on_marks_edited)
         self.btn_mark_out = QPushButton("设为出点")
         self.btn_mark_out.setToolTip("将预览当前位置设为出点")
         self.btn_mark_out.clicked.connect(lambda: self._set_mark_out())
@@ -731,7 +743,7 @@ class MainWindow(QMainWindow):
             self.cmb_source.setItemText(idx, label)
         self._on_source_changed()
 
-    def _on_source_changed(self) -> None:
+    def _on_source_changed(self, reset_marks: bool = False) -> None:
         path = self.cmb_source.currentData()
         if not path:
             self.lbl_source_info.setText("点击「添加视频…」或把视频拖入窗口。")
@@ -757,15 +769,30 @@ class MainWindow(QMainWindow):
             f"时长：{media.duration_text}　分辨率：{media.resolution_text}　帧率：{media.fps:.2f}",
             f"视频：{media.video_codec or '未知'}　{media.audio_summary()}",
         ]
+        if media.duration_ms > MAX_QTIME_MS:
+            lines.append(
+                f"注意：该视频超过 24 小时，入点/出点最多可设到 {format_ms_to_time(MAX_QTIME_MS)}。"
+            )
+        if media.keyframe_interval_ms >= 2000:
+            lines.append(
+                f"关键帧间隔约 {media.keyframe_interval_ms / 1000:.1f}s："
+                "快速模式的入点会吸附到关键帧，可能有偏差，需要精确请用兼容模式。"
+            )
         self.lbl_source_info.setText("\n".join(lines))
 
-        # 时间控件范围与源时长同步
-        cap = media.duration_ms
+        # 时间控件范围与源时长同步（超过 24h 的部分受 QTime 限制，需钳制避免回绕）
+        cap = min(media.duration_ms, MAX_QTIME_MS)
         for te in (self.te_in, self.te_out):
             te.setMinimumTime(ms_to_qtime(0))
             te.setMaximumTime(ms_to_qtime(cap))
-        self.te_in.setTime(ms_to_qtime(0))
-        self.te_out.setTime(ms_to_qtime(media.duration_ms))
+        # 探测完成（reset_marks=False）且用户已打过点时，只做钳制，不覆盖已有值
+        if reset_marks or not self._marks_user_set:
+            self.te_in.setTime(ms_to_qtime(0))
+            self.te_out.setTime(ms_to_qtime(cap))
+            self._marks_user_set = False
+        else:
+            self.te_in.setTime(ms_to_qtime(min(qtime_to_ms(self.te_in.time()), cap)))
+            self.te_out.setTime(ms_to_qtime(min(qtime_to_ms(self.te_out.time()), cap)))
 
         # 加载预览
         self.player.stop()
@@ -791,7 +818,7 @@ class MainWindow(QMainWindow):
         self._source_errors.pop(path, None)
         idx = self.cmb_source.currentIndex()
         self.cmb_source.removeItem(idx)
-        self._on_source_changed()
+        self._on_source_changed(reset_marks=True)
 
     # ------------------------------------------------------------------
     # 预览播放器
@@ -958,11 +985,16 @@ class MainWindow(QMainWindow):
             self.sld_volume.setValue(val)
             self.sld_volume.blockSignals(False)
 
+    def _on_marks_edited(self) -> None:
+        """用户手动编辑了入点/出点：此后不再被自动重置覆盖。"""
+        self._marks_user_set = True
+
     def _set_mark_in(self, ms: Optional[int] = None) -> None:
         if ms is None:
             if self.player.duration() <= 0:
                 return
             ms = self.player.position()
+        self._marks_user_set = True
         self.te_in.setTime(ms_to_qtime(ms))
 
     def _set_mark_out(self, ms: Optional[int] = None) -> None:
@@ -970,6 +1002,7 @@ class MainWindow(QMainWindow):
             if self.player.duration() <= 0:
                 return
             ms = self.player.position()
+        self._marks_user_set = True
         self.te_out.setTime(ms_to_qtime(ms))
 
     # ------------------------------------------------------------------
@@ -1014,6 +1047,7 @@ class MainWindow(QMainWindow):
 
         # 连续打点便利：添加后入点自动跳到当前出点
         self.te_in.setTime(ms_to_qtime(end))
+        self._marks_user_set = True
 
     def _insert_row(self, row: int, clip: ClipItem) -> None:
         self.table.insertRow(row)
@@ -1080,8 +1114,7 @@ class MainWindow(QMainWindow):
             return
         for row in rows:
             del self._clips[row]
-            self.table.removeRow(row)
-        self._refresh_sequence()
+        self._rebuild_table()
         self._refresh_summary()
 
     def _move_selected(self, delta: int) -> None:
@@ -1094,14 +1127,18 @@ class MainWindow(QMainWindow):
         if not (0 <= new_row < len(self._clips)):
             return
         self._clips[row], self._clips[new_row] = self._clips[new_row], self._clips[row]
-        self.table.insertRow(new_row)
-        for col in range(self.table.columnCount()):
-            item = self.table.takeItem(row, col)
-            self.table.setItem(new_row, col, item)
-        self.table.removeRow(row)
+        # 表格按 _clips 全量重绘：避免"内部顺序已变、表格没动"的错位
+        # （QTableWidget.insertRow 会改变后续行下标，逐格搬移极易漏同步）
+        self._rebuild_table()
         self.table.selectRow(new_row)
-        self._refresh_sequence()
         self._refresh_summary()
+
+    def _rebuild_table(self) -> None:
+        """按 self._clips 重建整个表格（单一数据源，避免双份状态不同步）。"""
+        self.table.setRowCount(0)
+        for i, clip in enumerate(self._clips):
+            self._insert_row(i, clip)
+        self._refresh_sequence()
 
     def _refresh_summary(self) -> None:
         total = sum(c.duration_ms for c in self._clips)

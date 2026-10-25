@@ -119,6 +119,12 @@ class MediaInfo:
     video_codec: str = ""
     pix_fmt: str = ""
     fps: float = 0.0
+    # 像素宽高比（如 "1:1" / "4:3"）：SAR 不同的源流复制拼接后画面比例会异常
+    sample_aspect_ratio: str = ""
+    # 编码档次（如 "High" / "Main"）：档次不同的源流复制拼接可能解码异常
+    profile: str = ""
+    # 估算的关键帧间隔（毫秒，0 表示未知）：快速模式裁剪点会吸附到关键帧
+    keyframe_interval_ms: int = 0
     has_audio: bool = False
     audio_codec: str = ""
     audio_sample_rate: int = 0
