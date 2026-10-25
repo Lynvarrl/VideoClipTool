@@ -64,6 +64,18 @@ def _no_window_flag() -> int:
     return 0
 
 
+def even_up(value: int) -> int:
+    """把尺寸向上取偶数。
+
+    yuv420p 要求宽高为偶数；更重要的是，当目标宽/高为奇数时，
+    `scale=W:H:force_original_aspect_ratio=decrease` 会因 SAR 取整输出 W+1 / H+1，
+    紧接着 pad 到 W:H 会直接报
+    "Padded dimensions cannot be smaller than input dimensions" 导致导出失败。
+    """
+    n = max(2, int(value))
+    return n if n % 2 == 0 else n + 1
+
+
 # ---------------------------------------------------------------------------
 # concat 清单（快速/兼容模式拼接共用）
 # ---------------------------------------------------------------------------
@@ -140,9 +152,11 @@ def build_cut_command(
     if mode == ExportMode.COMPAT:
         if not (target_width > 0 and target_height > 0):
             raise ValueError("兼容模式需要目标分辨率")
+        # 目标尺寸统一取偶数，避免 scale 舍入后超出 pad 目标导致失败
+        tw, th = even_up(target_width), even_up(target_height)
         vf = (
-            f"scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
-            f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"scale={tw}:{th}:force_original_aspect_ratio=decrease,"
+            f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=black,"
             f"fps={COMPAT_FPS},setsar=1"
         )
         cmd += ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
@@ -224,6 +238,20 @@ def validate_fast_mode(clips: List[ClipItem]) -> Tuple[bool, List[str]]:
         pix_fmts = {m.pix_fmt for m in media_list if m.pix_fmt}
         if len(pix_fmts) > 1:
             problems.append("片段像素格式不一致（流复制拼接会失败）")
+        # 像素宽高比：SAR 不同的源拼在一起会导致画面比例异常
+        sars = {m.sample_aspect_ratio for m in media_list if m.sample_aspect_ratio}
+        if len(sars) > 1:
+            problems.append(
+                f"片段像素宽高比（SAR）不一致（{'、'.join(sorted(sars))}），"
+                "流复制拼接后画面比例可能异常，请用兼容模式"
+            )
+        # 编码档次：High/Main 混拼时输出只会保留第一条的解码参数，可能播不出来
+        profiles = {m.profile for m in media_list if m.profile}
+        if len(profiles) > 1:
+            problems.append(
+                f"片段编码档次不一致（{'、'.join(sorted(profiles))}），"
+                "流复制拼接可能解码异常，请用兼容模式"
+            )
 
         # 音轨数量与逐轨参数（多音轨）
         track_counts = {m.audio_stream_count for m in media_list}
@@ -248,12 +276,12 @@ def validate_fast_mode(clips: List[ClipItem]) -> Tuple[bool, List[str]]:
 
 
 def compute_compat_target(clips: List[ClipItem]) -> Tuple[int, int, int]:
-    """计算兼容模式统一目标参数：取所有片段的最大宽高，帧率固定。"""
+    """计算兼容模式统一目标参数：取所有片段的最大宽高（统一取偶数），帧率固定。"""
     widths = [c.media.width for c in clips if c.media and c.media.width]
     heights = [c.media.height for c in clips if c.media and c.media.height]
     w = max(widths) if widths else 1280
     h = max(heights) if heights else 720
-    return w, h, COMPAT_FPS
+    return even_up(w), even_up(h), COMPAT_FPS
 
 
 def compute_compat_audio_tracks(clips: List[ClipItem]) -> int:
@@ -359,15 +387,39 @@ def run_ffmpeg(
             if text:
                 on_log(text)
 
+    # 进程已退出但读取线程可能还没把管道尾部的数据入队，稍等再排空，避免丢失最后的进度/日志
+    t_out.join(timeout=0.5)
+    t_err.join(timeout=0.5)
+    for raw in _drain(out_lines):
+        line = raw.decode("utf-8", errors="replace").strip()
+        if line.startswith("progress="):
+            flush_progress()
+            progress_state.clear()
+        elif "=" in line:
+            k, _, v = line.partition("=")
+            progress_state[k.strip()] = v.strip()
+    for raw in _drain(err_lines):
+        text = raw.decode("utf-8", errors="replace").rstrip()
+        if text:
+            on_log(text)
+
     if not cancelled:
         flush_progress()
-    t_out.join(timeout=2)
-    t_err.join(timeout=2)
     try:
         code = proc.wait(timeout=1)
     except subprocess.TimeoutExpired:
         code = proc.returncode
     return code, cancelled
+
+
+def _drain(lines: "queue.Queue"):
+    """把队列中当前剩余的元素全部取出（非阻塞）。"""
+    items = []
+    while True:
+        try:
+            items.append(lines.get_nowait())
+        except queue.Empty:
+            return items
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +479,9 @@ def export_project(
                 return result
 
         expected_ms = project.total_duration_ms
+        # 记录导出前输出文件是否已存在：取消时只清理本次新建的半成品，绝不删用户原有文件
+        out_path = project.output.output_path
+        output_pre_existed = os.path.exists(out_path)
         tmpdir = tempfile.mkdtemp(prefix="vidclip_", dir=temp_root)
         result.log.append(f"临时目录：{tmpdir}")
         clip_files: List[str] = []
@@ -510,7 +565,6 @@ def export_project(
                 return result
 
             # ---- 阶段三：结果校验 ----
-            out_path = project.output.output_path
             if not (os.path.isfile(out_path) and os.path.getsize(out_path) > 0):
                 result.message = "导出失败：输出文件不存在或为空"
                 result.log.append(f"[错误] {result.message}")
@@ -519,7 +573,8 @@ def export_project(
             tolerance = max(1500, expected_ms * 0.05) if mode == ExportMode.FAST \
                 else max(1000, expected_ms * 0.02)
             try:
-                info = probe_media(out_path, ffprobe_path=ffprobe_path)
+                info = probe_media(out_path, ffprobe_path=ffprobe_path,
+                                   with_keyframe_interval=False)
                 actual_ms = info.duration_ms
             except Exception as exc:
                 result.message = f"导出后复测失败：{exc}"
@@ -544,6 +599,14 @@ def export_project(
 
         except ExportCancelled:
             result.status = STATUS_CANCELLED
+            # 拼接阶段被中断时，目标位置可能已留下一个不完整的视频，这里一并清理
+            if not output_pre_existed:
+                try:
+                    if os.path.isfile(out_path):
+                        os.remove(out_path)
+                        result.log.append(f"[清理] 已删除未完成的输出文件：{out_path}")
+                except OSError as exc:
+                    result.log.append(f"[警告] 未能删除未完成的输出文件：{exc}")
             result.message = "导出已取消"
             result.log.append("[取消] 导出被用户取消")
             return result
@@ -557,7 +620,14 @@ def export_project(
         result.log.append(f"[错误] {exc}")
         return result
     except FileNotFoundError as exc:
-        result.message = f"未找到 FFmpeg（{FFMPEG_NAME}）。请安装 FFmpeg 并加入 PATH。"
+        # 只有真的找不到 ffmpeg 才提示装 FFmpeg，避免掩盖其他"文件不存在"错误
+        if shutil.which(FFMPEG_NAME) is None:
+            result.message = (
+                f"未找到 FFmpeg（{FFMPEG_NAME}）。请安装 FFmpeg 并加入 PATH，"
+                "或在 README 中查看配置方式。"
+            )
+        else:
+            result.message = f"导出失败：{exc}"
         result.log.append(f"[错误] {result.message}")
         return result
     except Exception as exc:  # 兜底：任何未预期异常都归为失败

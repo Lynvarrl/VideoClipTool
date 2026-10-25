@@ -46,10 +46,13 @@ def _stream_duration_ms(stream: dict) -> Optional[int]:
         return None
 
 
-def probe_media(path: str, ffprobe_path: str = FFPROBE_NAME) -> MediaInfo:
+def probe_media(path: str, ffprobe_path: str = FFPROBE_NAME,
+                with_keyframe_interval: bool = True) -> MediaInfo:
     """探测单个媒体文件的基本信息。
 
     抛出 ProbeError：文件不存在、ffprobe 不可用、无视频流或无法解析。
+
+    with_keyframe_interval=False 可跳过关键帧间隔探测（导出后复测不需要，省一次 ffprobe）。
     """
     if not os.path.isfile(path):
         raise ProbeError(f"文件不存在：{path}")
@@ -128,7 +131,13 @@ def probe_media(path: str, ffprobe_path: str = FFPROBE_NAME) -> MediaInfo:
         height=int(video.get("height") or 0),
         video_codec=video.get("codec_name") or "",
         pix_fmt=video.get("pix_fmt") or "",
+        sample_aspect_ratio=video.get("sample_aspect_ratio") or "",
+        profile=video.get("profile") or "",
         fps=fps,
+        keyframe_interval_ms=(
+            probe_keyframe_interval_ms(path, ffprobe_path)
+            if with_keyframe_interval else 0
+        ),
         has_audio=audio is not None,
         audio_codec=audio.codec if audio else "",
         audio_sample_rate=audio.sample_rate if audio else 0,
@@ -136,6 +145,48 @@ def probe_media(path: str, ffprobe_path: str = FFPROBE_NAME) -> MediaInfo:
         container=(fmt.get("format_name") or "").split(",")[0],
         audio_streams=audio_streams,
     )
+
+
+def probe_keyframe_interval_ms(path: str, ffprobe_path: str = FFPROBE_NAME,
+                               window_s: float = 60.0) -> Optional[int]:
+    """估算视频的平均关键帧间隔（毫秒）；无法获取时返回 None。
+
+    只读取开头 ``window_s`` 秒内的关键帧时间戳，代价很小。用于提示：
+    快速模式（流复制）的裁剪起点会被吸附到最近的关键帧，GOP 越大偏差越大。
+    """
+    cmd = [
+        ffprobe_path, "-v", "error",
+        "-select_streams", "v:0",
+        "-skip_frame", "nokey",
+        "-show_entries", "frame=pts_time",
+        "-read_intervals", f"%+{window_s:g}",
+        "-of", "csv=p=0",
+        path,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=60, creationflags=_no_window_flag()
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+
+    pts: list[float] = []
+    for line in _decode(proc.stdout).splitlines():
+        token = line.strip().split(",")[0].strip()
+        if not token:
+            continue
+        try:
+            pts.append(float(token))
+        except ValueError:
+            continue
+    if len(pts) < 2:
+        return None
+    gaps = sorted(b - a for a, b in zip(pts, pts[1:]) if b > a)
+    if not gaps:
+        return None
+    return int(round(gaps[len(gaps) // 2] * 1000))  # 取中位数，抵抗偶发大间隔
 
 
 def _decode(data: bytes) -> str:

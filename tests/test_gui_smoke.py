@@ -244,6 +244,43 @@ class TestToolbarConnections:
         window.btn_up.click()
         assert [c.duration_ms for c in window._clips] == [1000, 2000]
 
+    def test_move_keeps_table_in_sync_with_clips(self, window):
+        """回归：排序后表格必须与 _clips 完全一致。
+
+        曾经的缺陷是只交换了 _clips、表格原地不动（insertRow 会改变后续行下标），
+        导致界面顺序与导出顺序不符且不报错。
+        """
+        media = _register_source(window, path="D:/sync.mp4", duration=30_000)
+        window.cmb_source.setCurrentIndex(window.cmb_source.findData(media.path))
+        for a, b in [(0, 1000), (1000, 3000), (3000, 6000)]:
+            _set_te(window.te_in, a)
+            _set_te(window.te_out, b)
+            window._add_clip()
+
+        def table_marks():
+            return [window.table.item(r, 2).text() for r in range(window.table.rowCount())]
+
+        def clip_marks():
+            from models import format_ms_to_time
+            return [format_ms_to_time(c.start_ms) for c in window._clips]
+
+        assert table_marks() == ["00:00:00.000", "00:00:01.000", "00:00:03.000"]
+
+        window.table.selectRow(0)
+        window.btn_down.click()
+        assert clip_marks() == ["00:00:01.000", "00:00:00.000", "00:00:03.000"]
+        assert table_marks() == clip_marks(), "下移后表格未跟随 _clips"
+
+        window.btn_up.click()
+        assert clip_marks() == ["00:00:00.000", "00:00:01.000", "00:00:03.000"]
+        assert table_marks() == clip_marks(), "上移后表格未跟随 _clips"
+
+        # 删除中间一行后表格仍应保持一致
+        window.table.selectRow(1)
+        window.btn_delete.click()
+        assert clip_marks() == ["00:00:00.000", "00:00:03.000"]
+        assert table_marks() == clip_marks(), "删除后表格未跟随 _clips"
+
 
 class TestDragDrop:
     def _drag_enter(self, win, paths):

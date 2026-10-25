@@ -169,6 +169,16 @@ class TestBuildCutCommand:
         with pytest.raises(ValueError):
             build_cut_command("in.mp4", 0, 1, "o.mp4", ExportMode.COMPAT, _media())
 
+    def test_compat_odd_target_is_evened(self):
+        """奇数目标会被取偶，否则 pad 会因 scale 舍入超出目标而失败。"""
+        cmd = build_cut_command(
+            "in.mp4", 0, 1, "o.mp4", ExportMode.COMPAT, _media(),
+            target_width=853, target_height=481,
+        )
+        vf = cmd[cmd.index("-vf") + 1]
+        assert "scale=854:482" in vf
+        assert "pad=854:482" in vf
+
 
 class TestBuildConcatCommand:
     def test_structure(self):
