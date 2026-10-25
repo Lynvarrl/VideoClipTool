@@ -1,0 +1,1286 @@
+"""主窗口：片段列表为中心的轻量视频裁剪拼接工具界面。
+
+交互要点：
+  - 拖拽或点击导入多个源视频（后台探测媒体信息）；
+  - 内嵌预览播放器：播放/暂停、拖动进度条、±1 秒/±1 帧步进，一键设入点/出点；
+  - 入点/出点使用毫秒级时间控件（QTimeEdit，HH:mm:ss.zzz），无需手敲格式；
+  - 双击片段行中的入点/出点可修改；删除/上移/下移片段；
+  - 输出设置（目录、文件名、模式）+ 进度/日志/取消；成功/失败/取消三态明确区分。
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Dict, List, Optional
+
+from PySide6.QtCore import QLocale, Qt, QTime, QUrl
+from PySide6.QtGui import QFont
+from PySide6.QtMultimedia import (
+    QAudioDevice,
+    QAudioOutput,
+    QMediaDevices,
+    QMediaMetaData,
+    QMediaPlayer,
+)
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTimeEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ffmpeg_service import (
+    STATUS_CANCELLED,
+    STATUS_FAILED,
+    STATUS_SUCCESS,
+    validate_fast_mode,
+)
+from models import (
+    ClipItem,
+    ExportMode,
+    MediaInfo,
+    OutputSettings,
+    Project,
+    format_ms_to_time,
+)
+from workers import ExportWorker, ProbeWorker
+
+VIDEO_EXTS = {
+    ".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv", ".webm",
+    ".wmv", ".m4v", ".3gp", ".mpg", ".mpeg",
+}
+
+VIDEO_FILTER = (
+    "视频文件 ("
+    + " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTS))
+    + ");;所有文件 (*.*)"
+)
+
+# ---------------------------------------------------------------------------
+# 毫秒 <-> QTime（QTime 以 00:00:00 为基准；超过 24h 的视频仍以 ms 存储）
+# ---------------------------------------------------------------------------
+
+_QTIME_BASE = QTime(0, 0, 0)
+
+# 视为“未自定义”的默认输出文件名
+DEFAULT_OUTPUT_NAME = "output.mp4"
+OUTPUT_SUFFIX = "_拼接"
+
+
+def ms_to_qtime(ms: int) -> QTime:
+    return _QTIME_BASE.addMSecs(max(0, int(ms)))
+
+
+def qtime_to_ms(t: QTime) -> int:
+    return _QTIME_BASE.msecsTo(t)
+
+
+def unique_output_filename(directory: str, stem: str, ext: str = ".mp4") -> str:
+    """生成不与现有文件冲突的输出文件名：``<stem>_拼接.mp4``，冲突时追加 _2、_3。"""
+    base = f"{stem.strip()}{OUTPUT_SUFFIX}"
+    candidate = f"{base}{ext}"
+    i = 2
+    while os.path.exists(os.path.join(directory, candidate)):
+        candidate = f"{base}_{i}{ext}"
+        i += 1
+    return candidate
+
+
+class TimeEditDialog(QDialog):
+    """双击片段时间码时弹出的时间编辑对话框（毫秒级时间控件）。"""
+
+    def __init__(self, parent, title: str, initial_ms: int, max_ms: int):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        lay = QVBoxLayout(self)
+        self.te = QTimeEdit(ms_to_qtime(initial_ms))
+        self.te.setDisplayFormat("HH:mm:ss.zzz")
+        self.te.setMinimumTime(ms_to_qtime(0))
+        cap = 23 * 3600_000 + 59 * 60_000 + 59_000 + 999
+        self.te.setMaximumTime(ms_to_qtime(min(max_ms, cap)))
+        self.te.setButtonSymbols(QTimeEdit.ButtonSymbols.NoButtons)
+        lay.addWidget(self.te)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def value_ms(self) -> int:
+        return qtime_to_ms(self.te.time())
+
+
+class MainWindow(QMainWindow):
+    """应用主窗口。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("视频裁剪拼接工具")
+        self.resize(1120, 900)
+
+        # ---- 状态 ----
+        self._sources: Dict[str, MediaInfo] = {}
+        self._source_errors: Dict[str, str] = {}
+        self._probe_workers: List[ProbeWorker] = []
+        self._clips: List[ClipItem] = []
+        self._export_worker: Optional[ExportWorker] = None
+        self._exporting = False
+        self._scrubbing = False  # 正在拖动预览进度条
+        self._last_output_dir: str = ""
+        self._last_video_dir: str = ""
+        # 用户是否手动改过输出目录/文件名（手动后不再自动覆盖）
+        self._output_dir_touched = False
+        self._output_name_touched = False
+
+        # ---- 播放器 ----
+        self.player = QMediaPlayer(self)
+        self.audio_output = QAudioOutput(self)
+        self.audio_output.setVolume(0.8)
+        self.player.setAudioOutput(self.audio_output)
+        self.player.errorOccurred.connect(self._on_player_error)
+
+        self._build_ui()
+        self._apply_style()
+        # 预览音频：音轨/输出设备/音量/静音控件信号
+        self._media_devices = QMediaDevices(self)
+        self.player.tracksChanged.connect(self._on_player_tracks_changed)
+        self.player.activeTracksChanged.connect(self._sync_track_selector)
+        self.audio_output.mutedChanged.connect(self._on_muted_changed)
+        self.audio_output.volumeChanged.connect(self._on_volume_changed)
+        self.cmb_audio_track.currentIndexChanged.connect(self._on_track_chosen)
+        self.cmb_audio_device.currentIndexChanged.connect(self._on_device_chosen)
+        self.btn_mute.clicked.connect(self._toggle_mute)
+        self.sld_volume.valueChanged.connect(self._on_volume_slider)
+        self._media_devices.audioOutputsChanged.connect(self._refresh_audio_devices)
+        self._refresh_audio_devices()
+        self._on_muted_changed(self.audio_output.isMuted())
+        self._on_volume_changed(self.audio_output.volume())
+        self._refresh_summary()
+        self._update_export_buttons()
+        self.setAcceptDrops(True)
+        self.lbl_preview.setText("导入视频后可在此预览打点。")
+
+    # ------------------------------------------------------------------
+    # UI 构建
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(18, 14, 18, 12)
+        root.setSpacing(10)
+
+        title = QLabel("视频裁剪拼接工具")
+        title.setObjectName("appTitle")
+        subtitle = QLabel(
+            "从多个源视频中选取片段、调整顺序并拼接输出。预览画面上直接打点，"
+            "快速模式使用流复制，兼容模式统一重编码。"
+        )
+        subtitle.setObjectName("appSubtitle")
+        subtitle.setWordWrap(True)
+        root.addWidget(title)
+        root.addWidget(subtitle)
+
+        toolbar = QHBoxLayout()
+        self.btn_add_video = QPushButton("添加视频…")
+        self.btn_add_video.setObjectName("primary")
+        self.btn_delete = QPushButton("删除片段")
+        self.btn_up = QPushButton("上移")
+        self.btn_down = QPushButton("下移")
+        for b in (self.btn_add_video, self.btn_delete, self.btn_up, self.btn_down):
+            toolbar.addWidget(b)
+        self.btn_add_video.clicked.connect(self._browse_videos)
+        self.btn_delete.clicked.connect(self._delete_selected)
+        self.btn_up.clicked.connect(lambda: self._move_selected(-1))
+        self.btn_down.clicked.connect(lambda: self._move_selected(1))
+        toolbar.addStretch(1)
+        self.lbl_total = QLabel()
+        self.lbl_total.setObjectName("totalLabel")
+        toolbar.addWidget(self.lbl_total)
+        root.addLayout(toolbar)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_source_panel())
+        splitter.addWidget(self._build_clip_panel())
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([400, 700])
+        root.addWidget(splitter, 1)
+
+        root.addWidget(self._build_output_group())
+        root.addWidget(self._build_log_group())
+
+        self.edit_dir.textEdited.connect(self._on_output_dir_edited)
+        self.edit_name.textEdited.connect(self._on_output_name_edited)
+
+        menubar = self.menuBar()
+        help_menu = menubar.addMenu("帮助")
+        help_menu.addAction("使用说明", self._show_help)
+
+    def _on_output_dir_edited(self, _text: str) -> None:
+        self._output_dir_touched = True
+
+    def _on_output_name_edited(self, _text: str) -> None:
+        self._output_name_touched = True
+
+    def _build_source_panel(self) -> QWidget:
+        panel = QWidget()
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        group = QGroupBox("源视频与预览")
+        glay = QVBoxLayout(group)
+        glay.setSpacing(6)
+
+        self.cmb_source = QComboBox()
+        self.cmb_source.currentIndexChanged.connect(self._on_source_changed)
+        glay.addWidget(self.cmb_source)
+
+        src_actions = QHBoxLayout()
+        self.btn_remove_source = QPushButton("移除当前源")
+        self.btn_remove_source.clicked.connect(self._remove_current_source)
+        src_actions.addWidget(self.btn_remove_source)
+        src_actions.addStretch(1)
+        glay.addLayout(src_actions)
+
+        # ---- 预览播放器 ----
+        self.video_view = QVideoWidget()
+        self.video_view.setMinimumHeight(110)
+        self.video_view.setMaximumHeight(150)
+        self.player.setVideoOutput(self.video_view)
+        glay.addWidget(self.video_view)
+
+        ctl = QHBoxLayout()
+        ctl.setSpacing(6)
+        self.btn_frame_back = QPushButton("◀帧")
+        self.btn_sec_back = QPushButton("◀1秒")
+        self.btn_play = QPushButton("▶ 播放")
+        self.btn_play.setObjectName("primary")
+        self.btn_sec_fwd = QPushButton("1秒▶")
+        self.btn_frame_fwd = QPushButton("帧▶")
+        self.btn_frame_back.setToolTip("后退一帧")
+        self.btn_sec_back.setToolTip("后退 1 秒")
+        self.btn_sec_fwd.setToolTip("前进 1 秒")
+        self.btn_frame_fwd.setToolTip("前进一帧")
+        for b in (self.btn_frame_back, self.btn_sec_back, self.btn_play,
+                  self.btn_sec_fwd, self.btn_frame_fwd):
+            ctl.addWidget(b)
+        self.btn_frame_back.clicked.connect(lambda: self._step(-1))
+        self.btn_sec_back.clicked.connect(lambda: self._step(-1000))
+        self.btn_sec_fwd.clicked.connect(lambda: self._step(1000))
+        self.btn_frame_fwd.clicked.connect(lambda: self._step(1))
+        self.btn_play.clicked.connect(self._toggle_play)
+        self.player.playbackStateChanged.connect(self._on_playback_state)
+        glay.addLayout(ctl)
+
+        self.scrub = QSlider(Qt.Orientation.Horizontal)
+        self.scrub.setRange(0, 0)
+        self.scrub.sliderPressed.connect(self._on_scrub_pressed)
+        self.scrub.sliderReleased.connect(self._on_scrub_released)
+        self.scrub.sliderMoved.connect(self._on_scrub_moved)
+        self.player.positionChanged.connect(self._on_position_changed)
+        self.player.durationChanged.connect(self._on_duration_changed)
+        glay.addWidget(self.scrub)
+
+        trow = QHBoxLayout()
+        self.lbl_current = QLabel("00:00:00.000")
+        self.lbl_current.setObjectName("timecode")
+        self.lbl_duration = QLabel("00:00:00.000")
+        self.lbl_duration.setObjectName("timecode")
+        trow.addWidget(self.lbl_current)
+        trow.addStretch(1)
+        trow.addWidget(self.lbl_duration)
+        glay.addLayout(trow)
+
+        # ---- 音频：音轨选择 / 输出设备 / 静音 / 音量 ----
+        track_row = QHBoxLayout()
+        track_row.setSpacing(6)
+        track_row.addWidget(QLabel("音轨"))
+        self.cmb_audio_track = QComboBox()
+        self.cmb_audio_track.setToolTip("多音轨视频可在此切换预览音轨")
+        self.cmb_audio_track.setEnabled(False)
+        track_row.addWidget(self.cmb_audio_track, 1)
+        self.btn_mute = QPushButton("静音")
+        self.btn_mute.setFixedWidth(72)
+        self.btn_mute.setCheckable(False)
+        self.btn_mute.setToolTip("静音/取消静音")
+        self.sld_volume = QSlider(Qt.Orientation.Horizontal)
+        self.sld_volume.setRange(0, 100)
+        self.sld_volume.setValue(80)
+        self.sld_volume.setFixedWidth(96)
+        self.sld_volume.setToolTip("预览音量")
+        track_row.addWidget(self.btn_mute)
+        track_row.addWidget(self.sld_volume)
+        glay.addLayout(track_row)
+
+        device_row = QHBoxLayout()
+        device_row.setSpacing(6)
+        device_row.addWidget(QLabel("输出设备"))
+        self.cmb_audio_device = QComboBox()
+        self.cmb_audio_device.setToolTip("选择预览声音从哪个扬声器/耳机输出")
+        device_row.addWidget(self.cmb_audio_device, 1)
+        glay.addLayout(device_row)
+
+        self.lbl_preview = QLabel()
+        self.lbl_preview.setObjectName("previewHint")
+        self.lbl_preview.setWordWrap(True)
+        self.lbl_preview.setMaximumHeight(20)
+        glay.addWidget(self.lbl_preview)
+
+        self.lbl_source_info = QLabel()
+        self.lbl_source_info.setObjectName("muted")
+        self.lbl_source_info.setWordWrap(True)
+        self.lbl_source_info.setMaximumHeight(46)
+        glay.addWidget(self.lbl_source_info)
+
+        # ---- 入点 / 出点（毫秒级时间控件 + 一键打点） ----
+        glay.addSpacing(4)
+        inrow = QHBoxLayout()
+        inrow.addWidget(QLabel("入点"))
+        self.te_in = QTimeEdit()
+        self.te_in.setDisplayFormat("HH:mm:ss.zzz")
+        self.te_in.setTime(ms_to_qtime(0))
+        self.te_in.setButtonSymbols(QTimeEdit.ButtonSymbols.NoButtons)
+        self.btn_mark_in = QPushButton("设为入点")
+        self.btn_mark_in.setToolTip("将预览当前位置设为入点")
+        self.btn_mark_in.clicked.connect(lambda: self._set_mark_in())
+        inrow.addWidget(self.te_in, 1)
+        inrow.addWidget(self.btn_mark_in)
+        glay.addLayout(inrow)
+
+        outrow = QHBoxLayout()
+        outrow.addWidget(QLabel("出点"))
+        self.te_out = QTimeEdit()
+        self.te_out.setDisplayFormat("HH:mm:ss.zzz")
+        self.te_out.setTime(ms_to_qtime(1000))
+        self.te_out.setButtonSymbols(QTimeEdit.ButtonSymbols.NoButtons)
+        self.btn_mark_out = QPushButton("设为出点")
+        self.btn_mark_out.setToolTip("将预览当前位置设为出点")
+        self.btn_mark_out.clicked.connect(lambda: self._set_mark_out())
+        outrow.addWidget(self.te_out, 1)
+        outrow.addWidget(self.btn_mark_out)
+        glay.addLayout(outrow)
+
+        self.btn_add_clip = QPushButton("＋ 添加片段")
+        self.btn_add_clip.setObjectName("primary")
+        self.btn_add_clip.clicked.connect(self._add_clip)
+        glay.addWidget(self.btn_add_clip)
+        glay.addStretch(1)
+        panel.layout().addWidget(group)
+        return panel
+
+    def _build_clip_panel(self) -> QWidget:
+        panel = QWidget()
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        group = QGroupBox("片段列表")
+        glay = QVBoxLayout(group)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["#", "源文件", "入点", "出点", "片段时长", "媒体信息"]
+        )
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
+        glay.addWidget(self.table)
+        panel.layout().addWidget(group)
+        return panel
+
+    def _build_output_group(self) -> QWidget:
+        group = QGroupBox("输出设置")
+        lay = QVBoxLayout(group)
+        lay.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("输出目录"))
+        self.edit_dir = QLineEdit()
+        self.edit_dir.setPlaceholderText("选择输出目录…")
+        self.btn_browse = QPushButton("浏览…")
+        self.btn_browse.clicked.connect(self._browse_output_dir)
+        row1.addWidget(self.edit_dir, 1)
+        row1.addWidget(self.btn_browse)
+        lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("文件名"))
+        self.edit_name = QLineEdit(DEFAULT_OUTPUT_NAME)
+        row2.addWidget(self.edit_name, 1)
+        row2.addWidget(QLabel("模式"))
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItem("快速模式（流复制，不重编码）", ExportMode.FAST)
+        self.cmb_mode.addItem("兼容模式（统一重编码，边界精确）", ExportMode.COMPAT)
+        row2.addWidget(self.cmb_mode)
+        lay.addLayout(row2)
+
+        row4 = QHBoxLayout()
+        self.lbl_progress = QLabel("0%")
+        self.lbl_progress.setObjectName("progressText")
+        self.lbl_progress.setMinimumWidth(110)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.btn_export = QPushButton("开始导出")
+        self.btn_export.setObjectName("primary")
+        self.btn_export.clicked.connect(self._start_export)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.clicked.connect(self._cancel_export)
+        self.btn_open_folder = QPushButton("打开输出文件夹")
+        self.btn_open_folder.clicked.connect(self._open_output_folder)
+        row4.addWidget(self.lbl_progress)
+        row4.addWidget(self.progress, 1)
+        row4.addWidget(self.btn_export)
+        row4.addWidget(self.btn_cancel)
+        row4.addWidget(self.btn_open_folder)
+        lay.addLayout(row4)
+        return group
+
+    def _build_log_group(self) -> QWidget:
+        group = QGroupBox("日志")
+        lay = QVBoxLayout(group)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(600)
+        self.log_view.setMaximumHeight(104)
+        self.log_view.setFont(QFont("Consolas", 9))
+        lay.addWidget(self.log_view)
+        return group
+
+    # ------------------------------------------------------------------
+    # 样式（Claude 风格：暖纸色 + 陶土橙 + 衬线标题）
+    # ------------------------------------------------------------------
+
+    def _apply_style(self) -> None:
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background: #F5F4EE; color: #3D3D3A;
+                font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+                font-size: 9.5pt;
+            }
+            QLabel#appTitle {
+                font-family: Georgia, 'Times New Roman', 'STSong', 'SimSun', serif;
+                font-size: 23px; font-weight: 600; color: #2B2A27;
+                background: transparent;
+            }
+            QLabel#appSubtitle { color: #6A675E; background: transparent; }
+            QLabel#totalLabel {
+                color: #B05B3C; font-weight: 600; background: transparent;
+            }
+            QLabel#muted { color: #5F5C55; background: transparent; }
+            QLabel#previewHint { color: #8A867A; background: transparent; font-style: italic; }
+            QLabel#timecode {
+                color: #3D3D3A; font-family: Consolas, 'Courier New', monospace;
+                background: transparent;
+            }
+            QLabel#progressText { color: #5F5C55; background: transparent; }
+
+            QGroupBox {
+                background: #FFFFFF; border: 1px solid #E4E2D8;
+                border-radius: 12px; margin-top: 10px; padding: 12px 10px 10px 10px;
+                font-weight: 600; color: #3D3D3A;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin; left: 14px; top: 2px; padding: 0 6px;
+                background: #FFFFFF;
+            }
+
+            QPushButton {
+                background: #FFFFFF; border: 1px solid #D4D1C4; border-radius: 8px;
+                padding: 7px 14px; color: #3D3D3A; font-weight: 500;
+            }
+            QPushButton:hover { background: #F7F5EE; border-color: #C9C5B4; }
+            QPushButton:pressed { background: #EFEDE4; }
+            QPushButton:disabled {
+                color: #A39F92; background: #F3F2EC; border-color: #E6E4DA;
+            }
+            QPushButton#primary {
+                background: #D97757; color: #FFFFFF; border: 1px solid #D97757;
+                font-weight: 600;
+            }
+            QPushButton#primary:hover { background: #C96A49; border-color: #C96A49; }
+            QPushButton#primary:pressed { background: #B85C3D; border-color: #B85C3D; }
+            QPushButton#primary:disabled {
+                background: #E7D3C8; border-color: #E7D3C8; color: #F2E4DC;
+            }
+
+            QLineEdit, QComboBox, QTimeEdit, QPlainTextEdit {
+                background: #FFFFFF; border: 1px solid #D4D1C4; border-radius: 8px;
+                padding: 6px 9px; color: #3D3D3A; selection-background-color: #F0D6CA;
+                selection-color: #3D3D3A;
+            }
+            QLineEdit:focus, QComboBox:focus, QTimeEdit:focus, QPlainTextEdit:focus {
+                border: 1px solid #D97757;
+            }
+            QLineEdit:disabled, QComboBox:disabled, QTimeEdit:disabled {
+                background: #F3F2EC; color: #6A675E;
+            }
+            QComboBox::drop-down { border: none; width: 22px; }
+            QComboBox QAbstractItemView {
+                background: #FFFFFF; border: 1px solid #D4D1C4;
+                selection-background-color: #F0D6CA; selection-color: #3D3D3A;
+            }
+
+            QTableWidget {
+                background: #FFFFFF; border: 1px solid #E4E2D8; border-radius: 10px;
+                gridline-color: #EDEBE2; color: #3D3D3A; alternate-background-color: #FAF9F4;
+            }
+            QHeaderView::section {
+                background: #F0EEE6; color: #5F5C55; border: none;
+                border-bottom: 1px solid #E4E2D8; padding: 8px; font-weight: 600;
+            }
+            QTableWidget::item { padding: 5px 6px; }
+            QTableWidget::item:selected {
+                background: #F6E3D8; color: #8A4128;
+            }
+
+            QProgressBar {
+                border: 1px solid #E0DECF; border-radius: 7px; background: #ECEAE0;
+                min-height: 14px;
+            }
+            QProgressBar::chunk {
+                background: #D97757; border-radius: 6px;
+            }
+
+            QSlider::groove:horizontal {
+                height: 4px; background: #E4E2D8; border-radius: 2px;
+            }
+            QSlider::sub-page:horizontal {
+                background: #D97757; border-radius: 2px;
+            }
+            QSlider::handle:horizontal {
+                width: 14px; height: 14px; margin: -6px 0;
+                background: #FFFFFF; border: 2px solid #D97757; border-radius: 9px;
+            }
+            QSlider::handle:horizontal:hover { background: #D97757; }
+
+            QVideoWidget { background: #1F1E1B; border: 1px solid #E4E2D8; border-radius: 10px; }
+
+            QMenuBar { background: transparent; color: #3D3D3A; }
+            QMenuBar::item { background: transparent; padding: 4px 10px; border-radius: 6px; }
+            QMenuBar::item:selected { background: #F0D6CA; }
+            QMenu { background: #FFFFFF; border: 1px solid #D4D1C4; border-radius: 8px; }
+            QMenu::item { padding: 6px 22px; border-radius: 6px; }
+            QMenu::item:selected { background: #F6E3D8; color: #8A4128; }
+
+            QStatusBar { background: #EFEDE4; color: #5F5C55; }
+            QToolTip {
+                background: #3D3D3A; color: #F5F4EE; border: none; padding: 4px 8px;
+            }
+            QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+            QScrollBar::handle:vertical { background: #D4D1C4; border-radius: 5px; min-height: 30px; }
+            QScrollBar::handle:vertical:hover { background: #BDB9A9; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+            QScrollBar::handle:horizontal { background: #D4D1C4; border-radius: 5px; min-width: 30px; }
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+            QDialog { background: #F5F4EE; }
+        """)
+
+    # ------------------------------------------------------------------
+    # 输出目录 / 拖拽
+    # ------------------------------------------------------------------
+
+    def _browse_output_dir(self) -> None:
+        start = self._last_output_dir or os.path.expanduser("~")
+        directory = QFileDialog.getExistingDirectory(self, "选择输出目录", start)
+        if directory:
+            self.edit_dir.setText(directory)
+            self._output_dir_touched = True
+            self._last_output_dir = directory
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.statusBar().showMessage("松开鼠标导入视频文件…")
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self.statusBar().showMessage("", 0)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        paths: List[str] = []
+        skipped = 0
+        for url in event.mimeData().urls():
+            p = os.path.normpath(url.toLocalFile())
+            if not p:
+                continue
+            if not os.path.isfile(p):
+                skipped += 1
+                continue
+            if os.path.splitext(p)[1].lower() in VIDEO_EXTS:
+                paths.append(p)
+            else:
+                skipped += 1
+        if not paths:
+            self.statusBar().showMessage("未发现可导入的视频文件", 4000)
+            return
+        self.add_videos(paths)
+        hint = f"已导入 {len(paths)} 个视频" + (f"，忽略 {skipped} 个非视频文件" if skipped else "")
+        self.statusBar().showMessage(hint, 5000)
+
+    # ------------------------------------------------------------------
+    # 源视频：导入与探测
+    # ------------------------------------------------------------------
+
+    def _browse_videos(self) -> None:
+        """打开文件选择对话框，多选导入视频。"""
+        start = self._last_video_dir or os.path.expanduser("~")
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择视频文件", start, VIDEO_FILTER
+        )
+        if not paths:
+            return
+        paths = [os.path.normpath(p) for p in paths]
+        self._last_video_dir = os.path.dirname(paths[0])
+        # 即使全部是已导入的文件，也调用以保持行为一致
+        self.add_videos(paths)
+
+    def add_videos(self, paths: List[str]) -> None:
+        """导入视频（供按钮与测试共用）。"""
+        new_paths = []
+        for path in paths:
+            if path in self._sources:
+                continue
+            self._sources[path] = None
+            self.cmb_source.addItem(f"{os.path.basename(path)}（探测中…）", path)
+            new_paths.append(path)
+        self._start_probe(new_paths)
+        if new_paths:
+            self._auto_fill_output(new_paths[0])
+
+    def _auto_fill_output(self, reference_path: str) -> None:
+        """首次导入时智能填充输出目录（源所在目录）与文件名（源名_拼接.mp4）。
+
+        用户已手动编辑过对应字段则不再覆盖；自动生成的文件名会避让已存在文件。
+        """
+        source_dir = os.path.dirname(reference_path)
+        if (not self._output_dir_touched
+                and not self.edit_dir.text().strip() and source_dir):
+            self.edit_dir.setText(source_dir)
+            self._last_output_dir = source_dir
+
+        current_name = self.edit_name.text().strip()
+        if (not self._output_name_touched
+                and (not current_name or current_name == DEFAULT_OUTPUT_NAME)):
+            stem = os.path.splitext(os.path.basename(reference_path))[0]
+            ext = os.path.splitext(current_name)[1] or ".mp4"
+            out_dir = self.edit_dir.text().strip() or source_dir
+            self.edit_name.setText(unique_output_filename(out_dir, stem, ext))
+
+    def _start_probe(self, paths: List[str]) -> None:
+        if not paths:
+            return
+        worker = ProbeWorker(paths, self)
+        worker.probed.connect(self._on_probed)
+        self._probe_workers.append(worker)
+        worker.finished.connect(lambda: self._on_probe_finished(worker))
+        worker.start()
+
+    def _on_probe_finished(self, worker: ProbeWorker) -> None:
+        if worker in self._probe_workers:
+            self._probe_workers.remove(worker)
+        worker.deleteLater()
+
+    def _on_probed(self, path: str, media: Optional[MediaInfo], error: str) -> None:
+        if media is not None:
+            self._sources[path] = media
+            self._source_errors.pop(path, None)
+            label = f"{os.path.basename(path)}（{media.summary}）"
+        else:
+            self._sources[path] = None
+            self._source_errors[path] = error
+            label = f"{os.path.basename(path)}（探测失败）"
+        idx = self.cmb_source.findData(path)
+        if idx >= 0:
+            self.cmb_source.setItemText(idx, label)
+        self._on_source_changed()
+
+    def _on_source_changed(self) -> None:
+        path = self.cmb_source.currentData()
+        if not path:
+            self.lbl_source_info.setText("点击「添加视频…」或把视频拖入窗口。")
+            self.lbl_preview.setText("导入视频后可在此预览打点。")
+            self.player.stop()
+            self.player.setSource(QUrl())
+            self.cmb_audio_track.blockSignals(True)
+            self.cmb_audio_track.clear()
+            self.cmb_audio_track.setEnabled(False)
+            self.cmb_audio_track.blockSignals(False)
+            return
+        if path in self._source_errors:
+            self.lbl_source_info.setText(f"探测失败：{self._source_errors[path]}")
+            self.lbl_preview.setText("该文件无法识别，无法预览；仍可在确认源文件后重新导入。")
+            return
+        media = self._sources.get(path)
+        if media is None:
+            self.lbl_source_info.setText("正在探测媒体信息…")
+            self.lbl_preview.setText("正在准备预览…")
+            return
+
+        lines = [
+            f"时长：{media.duration_text}　分辨率：{media.resolution_text}　帧率：{media.fps:.2f}",
+            f"视频：{media.video_codec or '未知'}　{media.audio_summary()}",
+        ]
+        self.lbl_source_info.setText("\n".join(lines))
+
+        # 时间控件范围与源时长同步
+        cap = media.duration_ms
+        for te in (self.te_in, self.te_out):
+            te.setMinimumTime(ms_to_qtime(0))
+            te.setMaximumTime(ms_to_qtime(cap))
+        self.te_in.setTime(ms_to_qtime(0))
+        self.te_out.setTime(ms_to_qtime(media.duration_ms))
+
+        # 加载预览
+        self.player.stop()
+        self.cmb_audio_track.blockSignals(True)
+        self.cmb_audio_track.clear()
+        self.cmb_audio_track.setEnabled(False)
+        self.cmb_audio_track.blockSignals(False)
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.lbl_preview.setText("预览就绪：播放或拖到目标位置后点「设为入点/出点」。")
+
+    def _remove_current_source(self) -> None:
+        path = self.cmb_source.currentData()
+        if not path:
+            return
+        for clip in self._clips:
+            if clip.source_path == path:
+                QMessageBox.warning(
+                    self, "无法移除",
+                    "该源视频仍有片段在列表中，请先删除相关片段。",
+                )
+                return
+        self._sources.pop(path, None)
+        self._source_errors.pop(path, None)
+        idx = self.cmb_source.currentIndex()
+        self.cmb_source.removeItem(idx)
+        self._on_source_changed()
+
+    # ------------------------------------------------------------------
+    # 预览播放器
+    # ------------------------------------------------------------------
+
+    def _current_media(self) -> Optional[MediaInfo]:
+        path = self.cmb_source.currentData()
+        return self._sources.get(path) if path else None
+
+    def _toggle_play(self) -> None:
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            # 已播到结尾再次点击：从头播放
+            if self.player.duration() > 0 and self.player.position() >= self.player.duration() - 30:
+                self.player.setPosition(0)
+            self.player.play()
+
+    def _on_playback_state(self, state) -> None:
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        self.btn_play.setText("⏸ 暂停" if playing else "▶ 播放")
+
+    def _step(self, delta_ms: int) -> None:
+        if self.player.duration() <= 0:
+            return
+        self.player.pause()
+        if abs(delta_ms) == 1:
+            # 帧步进：按源帧率换算一帧毫秒数
+            media = self._current_media()
+            fps = media.fps if media and media.fps > 0 else 30.0
+            delta_ms = max(1, round(1000.0 / fps)) if delta_ms == 1 else -max(
+                1, round(1000.0 / fps))
+        target = max(0, min(self.player.duration(), self.player.position() + delta_ms))
+        self.player.setPosition(target)
+
+    def _on_position_changed(self, pos: int) -> None:
+        self.lbl_current.setText(format_ms_to_time(pos))
+        if not self._scrubbing:
+            self.scrub.setValue(pos)
+
+    def _on_duration_changed(self, dur: int) -> None:
+        self.scrub.setRange(0, max(0, dur))
+        self.lbl_duration.setText(format_ms_to_time(dur))
+
+    def _on_scrub_pressed(self) -> None:
+        self._scrubbing = True
+        self.player.pause()
+
+    def _on_scrub_moved(self, pos: int) -> None:
+        self.lbl_current.setText(format_ms_to_time(pos))
+
+    def _on_scrub_released(self) -> None:
+        self.player.setPosition(self.scrub.value())
+        self._scrubbing = False
+
+    def _on_player_error(self, error, message) -> None:
+        if error == QMediaPlayer.Error.NoError:
+            return
+        self.lbl_preview.setText(
+            f"无法预览该文件（系统解码器可能不支持此格式）。不影响导出，"
+            f"仍可直接在下方时间控件中输入入点/出点。"
+        )
+
+    # ---- 预览音频：音轨 / 输出设备 / 音量 ----
+
+    @staticmethod
+    def _track_label(index: int, meta) -> str:
+        parts = [f"音轨 {index + 1}"]
+        try:
+            lang = meta.value(QMediaMetaData.Key.Language)
+            if lang is not None:
+                name = QLocale.languageToString(lang)
+                if name and "Unspecified" not in name:
+                    parts.append(name)
+            title = meta.value(QMediaMetaData.Key.Title)
+            if title:
+                parts.append(str(title))
+        except Exception:
+            pass
+        return " · ".join(parts)
+
+    def _on_player_tracks_changed(self) -> None:
+        """源加载完成后刷新音轨列表，并确保至少激活一条音轨。"""
+        tracks = self.player.audioTracks()
+        combo = self.cmb_audio_track
+        combo.blockSignals(True)
+        combo.clear()
+        for i, meta in enumerate(tracks):
+            combo.addItem(self._track_label(i, meta), i)
+        combo.setEnabled(len(tracks) > 1)
+        active = self.player.activeAudioTrack()
+        if tracks:
+            if active < 0:
+                # 部分后端（尤其多音轨文件）不会自动激活音轨，需显式选择
+                self.player.setActiveAudioTrack(0)
+                active = 0
+            if combo.findData(active) >= 0:
+                combo.setCurrentIndex(combo.findData(active))
+        combo.blockSignals(False)
+        if not tracks and self.player.source().isValid():
+            self.lbl_preview.setText("此视频没有音轨，预览将静音；导出时可正常处理画面。")
+
+    def _sync_track_selector(self) -> None:
+        active = self.player.activeAudioTrack()
+        if active < 0:
+            return
+        idx = self.cmb_audio_track.findData(active)
+        if idx >= 0 and self.cmb_audio_track.currentIndex() != idx:
+            self.cmb_audio_track.blockSignals(True)
+            self.cmb_audio_track.setCurrentIndex(idx)
+            self.cmb_audio_track.blockSignals(False)
+
+    def _on_track_chosen(self, idx: int) -> None:
+        if idx < 0:
+            return
+        track_index = self.cmb_audio_track.itemData(idx)
+        if track_index is not None and track_index != self.player.activeAudioTrack():
+            self.player.setActiveAudioTrack(track_index)
+
+    def _refresh_audio_devices(self) -> None:
+        combo = self.cmb_audio_device
+        combo.blockSignals(True)
+        combo.clear()
+        current = self.audio_output.device()
+        current_id = bytes(current.id()) if current is not None else None
+        select = 0
+        for i, dev in enumerate(QMediaDevices.audioOutputs()):
+            label = dev.description()
+            if dev.isDefault():
+                label += "（默认）"
+            combo.addItem(label, dev)
+            if dev.isDefault() or bytes(dev.id()) == current_id:
+                select = i
+        if combo.count():
+            combo.setCurrentIndex(select)
+        combo.blockSignals(False)
+
+    def _on_device_chosen(self, idx: int) -> None:
+        if idx < 0:
+            return
+        dev = self.cmb_audio_device.itemData(idx)
+        if not isinstance(dev, QAudioDevice):
+            return
+        current = self.audio_output.device()
+        if current is None or bytes(dev.id()) != bytes(current.id()):
+            self.audio_output.setDevice(dev)
+
+    def _toggle_mute(self) -> None:
+        self.audio_output.setMuted(not self.audio_output.isMuted())
+
+    def _on_muted_changed(self, muted: bool) -> None:
+        self.btn_mute.setText("取消静音" if muted else "静音")
+        self.btn_mute.setToolTip("取消静音" if muted else "静音预览")
+
+    def _on_volume_slider(self, val: int) -> None:
+        target = val / 100.0
+        if abs(self.audio_output.volume() - target) > 0.005:
+            self.audio_output.setVolume(target)
+
+    def _on_volume_changed(self, vol: float) -> None:
+        val = int(round(vol * 100))
+        if self.sld_volume.value() != val:
+            self.sld_volume.blockSignals(True)
+            self.sld_volume.setValue(val)
+            self.sld_volume.blockSignals(False)
+
+    def _set_mark_in(self, ms: Optional[int] = None) -> None:
+        if ms is None:
+            if self.player.duration() <= 0:
+                return
+            ms = self.player.position()
+        self.te_in.setTime(ms_to_qtime(ms))
+
+    def _set_mark_out(self, ms: Optional[int] = None) -> None:
+        if ms is None:
+            if self.player.duration() <= 0:
+                return
+            ms = self.player.position()
+        self.te_out.setTime(ms_to_qtime(ms))
+
+    # ------------------------------------------------------------------
+    # 片段：添加 / 编辑 / 删除 / 排序
+    # ------------------------------------------------------------------
+
+    def _add_clip(self) -> None:
+        path = self.cmb_source.currentData()
+        if not path:
+            QMessageBox.warning(self, "未选择源", "请先导入并选择一个源视频。")
+            return
+        if path in self._source_errors:
+            QMessageBox.warning(self, "源不可用", f"该源视频探测失败：\n{self._source_errors[path]}")
+            return
+        media = self._sources.get(path)
+        if media is None:
+            QMessageBox.warning(self, "正在探测", "该源视频仍在探测中，请稍候。")
+            return
+        start = qtime_to_ms(self.te_in.time())
+        end = qtime_to_ms(self.te_out.time())
+        if start >= end:
+            QMessageBox.warning(self, "时间范围错误", "入点必须早于出点。")
+            return
+        if end > media.duration_ms:
+            QMessageBox.warning(
+                self, "超出源时长",
+                f"出点 {format_ms_to_time(end)} 超过源视频时长 {media.duration_text}。",
+            )
+            return
+
+        clip = ClipItem(
+            source_path=path,
+            source_name=os.path.basename(path),
+            start_ms=start,
+            end_ms=end,
+            media=media,
+        )
+        self._clips.append(clip)
+        self._insert_row(len(self._clips) - 1, clip)
+        self._refresh_sequence()
+        self._refresh_summary()
+
+        # 连续打点便利：添加后入点自动跳到当前出点
+        self.te_in.setTime(ms_to_qtime(end))
+
+    def _insert_row(self, row: int, clip: ClipItem) -> None:
+        self.table.insertRow(row)
+        seq = QTableWidgetItem()
+        seq.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.table.setItem(row, 0, seq)
+        self.table.setItem(row, 1, QTableWidgetItem(clip.source_name))
+        self._set_time_item(row, 2, clip.start_ms)
+        self._set_time_item(row, 3, clip.end_ms)
+        dur = QTableWidgetItem(clip.duration_text)
+        dur.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.table.setItem(row, 4, dur)
+        summary = QTableWidgetItem(clip.media.summary if clip.media else "")
+        self.table.setItem(row, 5, summary)
+
+    def _set_time_item(self, row: int, col: int, ms: int) -> None:
+        item = QTableWidgetItem(format_ms_to_time(ms))
+        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.table.setItem(row, col, item)
+
+    def _refresh_sequence(self) -> None:
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            item.setText(str(row + 1))
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+    def _on_cell_double_clicked(self, row: int, col: int) -> None:
+        if col not in (2, 3):
+            return
+        clip = self._clips[row]
+        is_in = col == 2
+        current_ms = clip.start_ms if is_in else clip.end_ms
+        max_ms = clip.media.duration_ms if clip.media else 24 * 3600_000
+        dlg = TimeEditDialog(self, f"编辑{'入点' if is_in else '出点'}", current_ms, max_ms)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        new_ms = dlg.value_ms()
+        if is_in:
+            if new_ms >= clip.end_ms:
+                QMessageBox.warning(self, "时间范围错误", "入点必须早于出点。")
+                return
+            clip.start_ms = new_ms
+        else:
+            if new_ms <= clip.start_ms:
+                QMessageBox.warning(self, "时间范围错误", "出点必须晚于入点。")
+                return
+            if clip.media and new_ms > clip.media.duration_ms:
+                QMessageBox.warning(
+                    self, "超出源时长",
+                    f"出点不能超过源视频时长 {clip.media.duration_text}。",
+                )
+                return
+            clip.end_ms = new_ms
+        self._set_time_item(row, 2, clip.start_ms)
+        self._set_time_item(row, 3, clip.end_ms)
+        self.table.item(row, 4).setText(clip.duration_text)
+        self._refresh_summary()
+
+    def _delete_selected(self) -> None:
+        rows = sorted({idx.row() for idx in self.table.selectionModel().selectedRows()},
+                      reverse=True)
+        if not rows:
+            QMessageBox.information(self, "未选择", "请先选中要删除的片段（可多选）。")
+            return
+        for row in rows:
+            del self._clips[row]
+            self.table.removeRow(row)
+        self._refresh_sequence()
+        self._refresh_summary()
+
+    def _move_selected(self, delta: int) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if len(rows) != 1:
+            QMessageBox.information(self, "未选择", "请选中一个片段后再移动。")
+            return
+        row = rows[0].row()
+        new_row = row + delta
+        if not (0 <= new_row < len(self._clips)):
+            return
+        self._clips[row], self._clips[new_row] = self._clips[new_row], self._clips[row]
+        self.table.insertRow(new_row)
+        for col in range(self.table.columnCount()):
+            item = self.table.takeItem(row, col)
+            self.table.setItem(new_row, col, item)
+        self.table.removeRow(row)
+        self.table.selectRow(new_row)
+        self._refresh_sequence()
+        self._refresh_summary()
+
+    def _refresh_summary(self) -> None:
+        total = sum(c.duration_ms for c in self._clips)
+        self.lbl_total.setText(f"片段 {len(self._clips)} 个 · 总时长 {format_ms_to_time(total)}")
+        self._update_export_buttons()
+
+    # ------------------------------------------------------------------
+    # 导出
+    # ------------------------------------------------------------------
+
+    def _update_export_buttons(self) -> None:
+        exporting = self._exporting
+        for w in (self.btn_add_video, self.btn_delete, self.btn_up, self.btn_down,
+                  self.btn_remove_source, self.btn_browse, self.edit_dir,
+                  self.edit_name, self.cmb_mode, self.cmb_source,
+                  self.te_in, self.te_out, self.btn_mark_in, self.btn_mark_out,
+                  self.btn_add_clip, self.video_view, self.scrub,
+                  self.btn_frame_back, self.btn_sec_back, self.btn_sec_fwd,
+                  self.btn_frame_fwd, self.btn_play):
+            w.setEnabled(not exporting)
+        self.btn_export.setEnabled(not exporting and len(self._clips) > 0)
+        self.btn_cancel.setEnabled(exporting)
+
+    def _start_export(self) -> None:
+        if self._exporting:
+            return
+        if not self._clips:
+            QMessageBox.warning(self, "空项目", "请先添加至少一个片段。")
+            return
+        directory = self.edit_dir.text().strip()
+        filename = self.edit_name.text().strip()
+        if not directory or not os.path.isdir(directory):
+            QMessageBox.warning(self, "输出目录无效", "请选择有效的输出目录。")
+            return
+        if not filename:
+            QMessageBox.warning(self, "文件名无效", "请填写输出文件名。")
+            return
+        if os.path.splitext(filename)[1].lower() not in (
+                ".mp4", ".mkv", ".mov", ".avi", ".ts", ".webm", ".flv"):
+            QMessageBox.warning(
+                self, "文件名无效",
+                "文件名需包含受支持的扩展名（.mp4 / .mkv / .mov / .avi / .ts / .webm / .flv）。",
+            )
+            return
+
+        mode = self.cmb_mode.currentData()
+
+        if mode == ExportMode.FAST:
+            ok, reasons = validate_fast_mode(self._clips)
+            if not ok:
+                answer = QMessageBox.question(
+                    self, "快速模式不可行",
+                    "当前片段不满足快速模式（流复制拼接）的条件：\n\n"
+                    + "\n".join(f"• {r}" for r in reasons)
+                    + "\n\n建议切换到兼容模式（统一重编码后拼接）。是否切换？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self.cmb_mode.setCurrentIndex(
+                        self.cmb_mode.findData(ExportMode.COMPAT))
+                    mode = ExportMode.COMPAT
+                else:
+                    return
+
+        output_path = os.path.join(directory, filename)
+        overwrite = False
+        if os.path.exists(output_path):
+            answer = QMessageBox.question(
+                self, "输出文件已存在",
+                f"输出文件已存在：\n{output_path}\n\n是否覆盖？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            overwrite = True
+
+        project = Project(
+            clips=list(self._clips),
+            output=OutputSettings(directory=directory, filename=filename, mode=mode),
+        )
+
+        self._exporting = True
+        self.progress.setValue(0)
+        self.lbl_progress.setText("0%")
+        self.log_view.clear()
+        self.log_view.appendPlainText("===== 开始导出 =====")
+        self.btn_open_folder.setEnabled(False)
+        self._update_export_buttons()
+        self.statusBar().showMessage("正在导出…")
+
+        worker = ExportWorker(project, overwrite=overwrite, parent=self)
+        worker.progress.connect(self._on_export_progress)
+        worker.log.connect(self._on_export_log)
+        worker.finished_export.connect(self._on_export_finished)
+        self._export_worker = worker
+        worker.start()
+
+    def _on_export_progress(self, percent: float, stage: str) -> None:
+        value = int(round(percent))
+        self.progress.setValue(value)
+        self.lbl_progress.setText(f"{value}% · {stage}")
+        self.statusBar().showMessage(f"正在导出：{stage}（{value}%）")
+
+    def _on_export_log(self, text: str) -> None:
+        self.log_view.appendPlainText(text)
+
+    def _on_export_finished(self, status: str, message: str, output_path: str) -> None:
+        self._exporting = False
+        self._update_export_buttons()
+
+        if status == STATUS_SUCCESS:
+            self.progress.setValue(100)
+            self.lbl_progress.setText("100% · 完成")
+            self.btn_open_folder.setEnabled(True)
+            self.statusBar().showMessage("导出成功")
+            QMessageBox.information(self, "导出成功", message)
+        elif status == STATUS_CANCELLED:
+            self.progress.setValue(0)
+            self.lbl_progress.setText("0%")
+            self.statusBar().showMessage("导出已取消")
+            QMessageBox.information(self, "已取消", "导出已取消，临时文件已清理。")
+        else:
+            self.progress.setValue(0)
+            self.lbl_progress.setText("0%")
+            self.statusBar().showMessage("导出失败")
+            QMessageBox.critical(self, "导出失败", message)
+
+        self.log_view.appendPlainText(f"===== {message} =====")
+        self._export_worker = None
+
+    def _cancel_export(self) -> None:
+        if self._export_worker is not None:
+            self.statusBar().showMessage("正在取消…")
+            self.log_view.appendPlainText("[用户] 请求取消导出…")
+            self._export_worker.cancel()
+
+    def _open_output_folder(self) -> None:
+        directory = self.edit_dir.text().strip()
+        if directory and os.path.isdir(directory):
+            os.startfile(directory)  # type: ignore[attr-defined]  # Windows
+
+    # ------------------------------------------------------------------
+    # 帮助 / 关闭
+    # ------------------------------------------------------------------
+
+    def _show_help(self) -> None:
+        QMessageBox.information(
+            self, "使用说明",
+            "1. 点击「添加视频…」或直接把视频拖入窗口；\n"
+            "2. 在左侧选择源视频，用预览播放器定位到目标位置：\n"
+            "   可播放/暂停、拖动进度条、按「◀1秒 / 1秒▶」粗调、「◀帧 / 帧▶」精调；\n"
+            "   点击「设为入点」「设为出点」完成打点，也可直接在时间控件里用"
+            "键盘或滚轮修改（时:分:秒.毫秒）；\n"
+            "3. 点击「＋ 添加片段」，同一源可添加多个不连续区间；"
+            "添加后入点会自动跳到当前出点，方便连续打点；\n"
+            "4. 双击片段行中的入点/出点可修改；用「删除/上移/下移」整理顺序；\n"
+            "5. 选择输出目录与文件名，选择模式后点击「开始导出」；\n"
+            "6. 导出中可随时「取消」，临时文件会被清理。\n\n"
+            "模式说明：\n"
+            "• 快速模式：流复制（-c copy），速度快、不损失画质，"
+            "但裁剪点受关键帧限制，不保证任意毫秒都精确；\n"
+            "• 兼容模式：统一分辨率/帧率/像素格式/音频参数后重编码，"
+            "时间边界精确，但速度较慢。",
+        )
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.player.stop()
+        if self._exporting and self._export_worker is not None:
+            answer = QMessageBox.question(
+                self, "导出进行中",
+                "导出正在进行，确定要取消并退出吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._export_worker.cancel()
+            self._export_worker.wait(5000)
+        event.accept()
