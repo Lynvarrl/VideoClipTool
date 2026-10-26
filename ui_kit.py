@@ -1,0 +1,479 @@
+"""界面主题与可复用控件（Claude 风格：暖纸色底 + 陶土橙强调 + 衬线标题）。
+
+主题与逻辑分离：颜色只在这里定义一次，样式表由调色板渲染生成，
+界面代码不再内联上百行 QSS。
+"""
+
+from __future__ import annotations
+
+from string import Template
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSplitter,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+# ---------------------------------------------------------------------------
+# 调色板（Claude / Anthropic 风格的暖色调）
+# ---------------------------------------------------------------------------
+
+PALETTE = {
+    # 底色与面
+    "bg": "#F0EEE6",            # 应用底色：暖纸色
+    "surface": "#FFFFFF",       # 卡片面
+    "surface_alt": "#FBFAF6",   # 卡片内浅底（交替行 / hover）
+    "header_bg": "#F5F3EC",     # 表头
+    "track": "#E8E5DA",         # 进度条 / 滑块轨道
+    "grid": "#EFEDE4",          # 表格网格线
+    # 描边
+    "border": "#E5E2D7",
+    "border_strong": "#D7D3C4",
+    "accent_line": "#C9A992",   # hover 时的描边
+    # 文字
+    "title": "#26251F",
+    "text": "#33322B",
+    "text_muted": "#6B6862",
+    "text_faint": "#918D7F",
+    # 强调色（陶土橙 / book cloth）
+    "accent": "#C05F3C",
+    "accent_hover": "#AC5232",
+    "accent_press": "#95462A",
+    "accent_deep": "#8E4227",   # 强调色系上的深色文字
+    "accent_soft": "#F8E9DF",   # 选中底
+    "accent_soft2": "#EFD6C7",  # 徽标 / 选中加深
+    "accent_bright": "#D97757",  # 进度条 / 滑块填充
+    "accent_disabled": "#E4C4B4",
+    # 视频画面
+    "video_bg": "#191817",
+    "video_bar": "#211F1C",
+    "video_text": "#D2CBBE",
+}
+
+
+# ---------------------------------------------------------------------------
+# 样式表
+# ---------------------------------------------------------------------------
+
+_QSS = Template(
+    """
+    QWidget {
+        background: $bg; color: $text;
+        font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+        font-size: 13px;
+    }
+    QMainWindow { background: $bg; }
+
+    /* ---- 标题区 ---- */
+    QLabel#appTitle {
+        font-family: Georgia, 'Times New Roman', 'Source Han Serif SC',
+                     'Songti SC', 'SimSun', serif;
+        font-size: 25px; font-weight: 600; color: $title; background: transparent;
+    }
+    QLabel#appSubtitle {
+        color: $text_muted; background: transparent; font-size: 12.5px;
+    }
+    QFrame#headerRule { background: $border; border: none; max-height: 1px; }
+    QLabel#badge {
+        background: $accent_soft2; color: $accent_deep; border-radius: 11px;
+        padding: 5px 13px; font-weight: 600; font-size: 12.5px;
+    }
+    QLabel#muted { color: $text_muted; background: transparent; }
+    QLabel#faint { color: $text_faint; background: transparent; font-style: italic; }
+    QLabel#timecode {
+        color: $text; background: transparent;
+        font-family: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+        font-size: 12px;
+    }
+    QLabel#progressText { color: $text_muted; background: transparent; }
+
+    /* ---- 卡片 ---- */
+    QGroupBox {
+        background: $surface; border: 1px solid $border; border-radius: 14px;
+        margin-top: 12px; padding: 13px 12px 11px 12px;
+        font-weight: 600; color: $title;
+    }
+    QGroupBox::title {
+        subcontrol-origin: margin; left: 16px; top: 0px; padding: 0 7px;
+        background: $surface; color: $title;
+    }
+
+    /* ---- 按钮 ---- */
+    QPushButton {
+        background: $surface; border: 1px solid $border_strong; border-radius: 9px;
+        padding: 7px 15px; color: $text; font-weight: 500;
+    }
+    QPushButton:hover { background: $surface_alt; border-color: $accent_line; }
+    QPushButton:pressed { background: $accent_soft; }
+    QPushButton:disabled {
+        color: $text_faint; background: $surface_alt; border-color: $border;
+    }
+    QPushButton#primary {
+        background: $accent; color: #FFFFFF; border: 1px solid $accent; font-weight: 600;
+    }
+    QPushButton#primary:hover { background: $accent_hover; border-color: $accent_hover; }
+    QPushButton#primary:pressed { background: $accent_press; border-color: $accent_press; }
+    QPushButton#primary:disabled {
+        background: $accent_disabled; border-color: $accent_disabled; color: #FCF3ED;
+    }
+
+    /* ---- 输入 ---- */
+    QLineEdit, QComboBox, QTimeEdit, QPlainTextEdit {
+        background: $surface; border: 1px solid $border_strong; border-radius: 9px;
+        padding: 6px 10px; color: $text;
+        selection-background-color: $accent_soft2; selection-color: $text;
+    }
+    QLineEdit:focus, QComboBox:focus, QTimeEdit:focus, QPlainTextEdit:focus {
+        border: 1px solid $accent;
+    }
+    QLineEdit:disabled, QComboBox:disabled, QTimeEdit:disabled {
+        background: $surface_alt; color: $text_faint;
+    }
+    QComboBox::drop-down { border: none; width: 22px; }
+    QComboBox QAbstractItemView {
+        background: $surface; border: 1px solid $border_strong; border-radius: 9px;
+        padding: 4px; selection-background-color: $accent_soft; selection-color: $text;
+    }
+
+    /* ---- 表格 ---- */
+    QTableWidget {
+        background: $surface; border: 1px solid $border; border-radius: 12px;
+        gridline-color: $grid; color: $text;
+        alternate-background-color: $surface_alt;
+        selection-background-color: $accent_soft; selection-color: $text;
+    }
+    QHeaderView::section {
+        background: $header_bg; color: $text_muted; border: none;
+        border-bottom: 1px solid $border; padding: 9px 8px; font-weight: 600;
+    }
+    QTableWidget::item { padding: 6px 8px; }
+    QTableWidget::item:selected { background: $accent_soft; color: $accent_deep; }
+
+    /* ---- 进度与滑块 ---- */
+    QProgressBar {
+        border: 1px solid $border; border-radius: 7px; background: $track;
+        min-height: 8px; max-height: 8px;
+    }
+    QProgressBar::chunk { background: $accent_bright; border-radius: 6px; }
+    QSlider::groove:horizontal { height: 5px; background: $track; border-radius: 3px; }
+    QSlider::sub-page:horizontal { background: $accent_bright; border-radius: 3px; }
+    QSlider::handle:horizontal {
+        width: 14px; height: 14px; margin: -5px 0; background: #FFFFFF;
+        border: 2px solid $accent; border-radius: 8px;
+    }
+    QSlider::handle:horizontal:hover { background: $accent_soft; }
+
+    /* ---- 视频画面 ---- */
+    QVideoWidget { background: $video_bg; }
+    QFrame#previewSurface {
+        background: $video_bg; border: 1px solid $border; border-radius: 12px;
+    }
+    QPushButton#zoomHandle {
+        background: rgba(32, 31, 28, 0.55); border: 1px solid rgba(255,255,255,0.18);
+        border-radius: 15px; color: #F0EAE0; font-size: 14px; padding: 0;
+    }
+    QPushButton#zoomHandle:hover { background: rgba(192, 95, 60, 0.85); }
+    QWidget#zoomPage { background: $video_bg; }
+    QWidget#zoomBar { background: $video_bar; }
+    QFrame#zoomFrame { background: $video_bg; }
+    QLabel#zoomHint { color: $video_text; background: transparent; font-size: 12.5px; }
+
+    /* ---- 分隔条 ---- */
+    QSplitter::handle { background: $bg; }
+    QSplitter::handle:hover { background: $accent_soft2; }
+    QSplitter::handle:horizontal { width: 9px; }
+    QSplitter::handle:vertical { height: 9px; }
+
+    /* ---- 可折叠分区 ---- */
+    QLabel#sectionTitle {
+        color: $text_muted; background: transparent; font-weight: 600;
+    }
+    QToolButton#collapseBtn {
+        background: transparent; border: none; padding: 0; color: $text_muted;
+    }
+    QToolButton#collapseBtn:hover { background: $accent_soft; border-radius: 6px; }
+
+    /* ---- 菜单 / 状态栏 / 提示 ---- */
+    QMenuBar { background: transparent; }
+    QMenuBar::item { padding: 5px 12px; border-radius: 7px; }
+    QMenuBar::item:selected { background: $accent_soft; }
+    QMenu {
+        background: $surface; border: 1px solid $border_strong;
+        border-radius: 10px; padding: 4px;
+    }
+    QMenu::item { padding: 7px 24px; border-radius: 7px; }
+    QMenu::item:selected { background: $accent_soft; color: $accent_deep; }
+    QStatusBar { background: $bg; color: $text_muted; border-top: 1px solid $border; }
+    QToolTip {
+        background: $title; color: $bg; border: none; padding: 5px 9px; border-radius: 6px;
+    }
+    QScrollArea { background: transparent; border: none; }
+
+    /* ---- 滚动条 ---- */
+    QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+    QScrollBar::handle:vertical {
+        background: $border_strong; border-radius: 5px; min-height: 30px;
+    }
+    QScrollBar::handle:vertical:hover { background: #BFBAA9; }
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+    QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+    QScrollBar::handle:horizontal {
+        background: $border_strong; border-radius: 5px; min-width: 30px;
+    }
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+
+    QDialog { background: $bg; }
+    """
+)
+
+
+def app_stylesheet() -> str:
+    """按调色板渲染出完整应用样式表。"""
+    return _QSS.substitute(PALETTE)
+
+
+# ---------------------------------------------------------------------------
+# 可复用控件
+# ---------------------------------------------------------------------------
+
+
+class PolicySplitter(QSplitter):
+    """按固定策略分配两个子项高度/宽度的分隔条（双项）。
+
+    QSplitter 自身在尺寸变化时的增量分配会把空间全部给到一侧，
+    这里在自身 resize 完成后重新按策略分配：
+    第二个子项最多占 ``second_max_ratio``，其余给第一个子项；
+    用户手动拖动分隔条后（``user_adjusted``）不再干预。
+    """
+
+    def __init__(self, *args, second_max_ratio: float = 0.58, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.second_max_ratio = second_max_ratio
+        self.user_adjusted = False
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.apply_policy()
+
+    def apply_policy(self) -> None:
+        if self.count() != 2 or self.user_adjusted:
+            return
+        total = self.height() - self.handleWidth() if self.orientation() == \
+            Qt.Orientation.Vertical else self.width() - self.handleWidth()
+        if total <= 10:
+            return
+        second_need = self.widget(1).sizeHint().height()
+        second = min(second_need, int(total * self.second_max_ratio))
+        first = total - second
+        if first <= 0 or second <= 0:
+            return
+        current = self.sizes()
+        if len(current) == 2 and abs(current[0] - first) <= 1:
+            return
+        self.setSizes([first, second])
+
+
+class VideoSurface(QVideoWidget):
+    """预览画面：额外支持双击（用于放大/还原）。"""
+
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        self.double_clicked.emit()
+        super().mouseDoubleClickEvent(event)
+
+
+class AspectFrame(QFrame):
+    """按宿主（PreviewSurface）当前高度与源宽高比报告 sizeHint 的画面框。
+
+    配合 QHBoxLayout 的 AlignHCenter 使用：宽度始终等于「高度 × 宽高比」，
+    使黑底正好贴合画面，两侧留出底色。
+    """
+
+    def __init__(self, aspect_provider, parent=None):
+        super().__init__(parent)
+        self._aspect_provider = aspect_provider
+
+    def sizeHint(self):  # noqa: N802
+        parent = self.parentWidget()
+        height = parent.height() if parent is not None and parent.height() > 0 else 180
+        width = max(80, int(round(height * self._aspect_provider())))
+        return QSize(width, height)
+
+    def minimumSizeHint(self):  # noqa: N802
+        return QSize(80, 88)
+
+
+class PreviewSurface(QWidget):
+    """预览画面：按源宽高比居中的黑底圆角画面 + 右上角「放大」按钮。
+
+    画面高度由外部（垂直分隔条 / 窗口）决定，宽度按「高度 × 宽高比」取，
+    两侧留出底色 —— 这样 16:9 的画面不会被拉成一条又宽又扁的黑条。
+    空间不足以按宽高比展开时，退化成与容器同宽（画面上下留黑边）。
+    """
+
+    zoom_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._aspect = 16.0 / 9.0
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.frame = AspectFrame(lambda: self._aspect)
+        self.frame.setObjectName("previewSurface")
+        frame_lay = QVBoxLayout(self.frame)
+        frame_lay.setContentsMargins(6, 6, 6, 6)
+        frame_lay.setSpacing(0)
+
+        self.video = VideoSurface()
+        self.video.setMinimumHeight(76)
+        self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        self.video.double_clicked.connect(self.zoom_requested.emit)
+        frame_lay.addWidget(self.video)
+
+        self.btn_zoom = QPushButton("⤢")
+        self.btn_zoom.setObjectName("zoomHandle")
+        self.btn_zoom.setFixedSize(30, 30)
+        self.btn_zoom.setToolTip("放大预览（Ctrl+`）")
+        self.btn_zoom.setParent(self.frame)
+        self.btn_zoom.clicked.connect(self.zoom_requested.emit)
+        self.btn_zoom.raise_()
+
+        outer.addWidget(self.frame)
+        outer.setAlignment(self.frame, Qt.AlignmentFlag.AlignHCenter)
+
+    def set_aspect(self, width: int, height: int) -> None:
+        """设置源画面宽高比（未知时按 16:9）。"""
+        self._aspect = width / height if (width > 0 and height > 0) else 16.0 / 9.0
+        self.frame.updateGeometry()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        # 画面框的 sizeHint 依赖自身高度，容器变化后需要失效重算
+        self.frame.updateGeometry()
+        margin = 14
+        self.btn_zoom.move(
+            max(0, self.frame.width() - self.btn_zoom.width() - margin), margin
+        )
+        self.btn_zoom.raise_()
+
+    def sizeHint(self):  # noqa: N802
+        return self.frame.sizeHint()
+
+
+class PreviewZoomPage(QWidget):
+    """放大预览页：画面铺满窗口，顶部一条提示栏。
+
+    与主工作区并列放在 QStackedWidget 中，按 Ctrl+` 切换。
+    """
+
+    exit_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("zoomPage")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        bar = QWidget()
+        bar.setObjectName("zoomBar")
+        bar_lay = QHBoxLayout(bar)
+        bar_lay.setContentsMargins(16, 9, 16, 9)
+        bar_lay.setSpacing(12)
+
+        self.lbl_hint = QLabel("放大预览　·　Ctrl+` 或 Esc 退出　·　双击画面也可退出")
+        self.lbl_hint.setObjectName("zoomHint")
+        self.btn_exit = QPushButton("退出放大")
+        bar_lay.addWidget(self.lbl_hint)
+        bar_lay.addStretch(1)
+        bar_lay.addWidget(self.btn_exit)
+        lay.addWidget(bar)
+
+        # 画面放进深色容器：QVideoWidget 在未渲染时不主动绘制背景
+        holder = QFrame()
+        holder.setObjectName("zoomFrame")
+        holder_lay = QVBoxLayout(holder)
+        holder_lay.setContentsMargins(0, 0, 0, 0)
+        holder_lay.setSpacing(0)
+        self.video = VideoSurface()
+        self.video.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        self.video.double_clicked.connect(self.exit_requested.emit)
+        holder_lay.addWidget(self.video)
+        lay.addWidget(holder, 1)
+
+        self.btn_exit.clicked.connect(self.exit_requested.emit)
+
+    def set_source_name(self, name: str) -> None:
+        """提示栏显示当前预览的源文件名。"""
+        base = "放大预览" + (f"　·　{name}" if name else "")
+        self.lbl_hint.setText(
+            f"{base}　·　Ctrl+` 或 Esc 退出　·　双击画面也可退出"
+        )
+
+
+class CollapsibleSection(QWidget):
+    """可折叠分区：标题行（箭头 + 文字）+ 内容。
+
+    用于日志这类次要区域，收起后可显著降低窗口所需的最小高度。
+    """
+
+    toggled = Signal(bool)
+
+    def __init__(self, title: str, content: QWidget, collapsed: bool = False,
+                 parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+
+        head = QWidget()
+        head_lay = QHBoxLayout(head)
+        head_lay.setContentsMargins(0, 0, 0, 0)
+        head_lay.setSpacing(4)
+        self.btn_toggle = QToolButton()
+        self.btn_toggle.setObjectName("collapseBtn")
+        self.btn_toggle.setCheckable(True)
+        self.btn_toggle.setChecked(not collapsed)
+        self.btn_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.btn_toggle.setFixedSize(22, 22)
+        self.btn_toggle.setToolTip("展开/收起")
+        label = QLabel(title)
+        label.setObjectName("sectionTitle")
+        head_lay.addWidget(self.btn_toggle)
+        head_lay.addWidget(label)
+        head_lay.addStretch(1)
+        self.head = head
+        self.label = label
+        lay.addWidget(head)
+        lay.addWidget(content)
+
+        self.content = content
+        self.btn_toggle.toggled.connect(self._apply)
+        self._apply(self.btn_toggle.isChecked())
+
+    def _apply(self, expanded: bool) -> None:
+        self.content.setVisible(expanded)
+        self.btn_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        # 让上层布局重新分配高度（否则折叠后空间不会还给相邻区域）
+        self.updateGeometry()
+        self.toggled.emit(expanded)
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.btn_toggle.setChecked(expanded)
+
+    def is_expanded(self) -> bool:
+        return self.btn_toggle.isChecked()

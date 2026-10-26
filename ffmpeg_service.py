@@ -56,6 +56,8 @@ class ExportResult:
     message: str = ""
     output_path: Optional[str] = None
     log: List[str] = field(default_factory=list)
+    # 非致命提示（如快速模式输出时长与设定有偏差），成功时一并告知用户
+    warnings: List[str] = field(default_factory=list)
 
 
 def _no_window_flag() -> int:
@@ -273,6 +275,40 @@ def validate_fast_mode(clips: List[ClipItem]) -> Tuple[bool, List[str]]:
                     )
 
     return len(problems) == 0, problems
+
+
+def duration_tolerance_ms(expected_ms: int, mode: str) -> int:
+    """输出时长校验容差（毫秒）：快速模式更宽松（流复制会吸附关键帧）。"""
+    if mode == ExportMode.FAST:
+        return max(1500, int(expected_ms * 0.05))
+    return max(1000, int(expected_ms * 0.02))
+
+
+def evaluate_duration(expected_ms: int, actual_ms: int,
+                      mode: str) -> Tuple[bool, str, str]:
+    """校验输出时长，返回 ``(是否失败, 失败消息, 警告消息)``。
+
+    快速模式（流复制）不重新编码，裁剪点会吸附到最近的关键帧，输出时长与
+    设定值存在偏差是**正常现象** —— 只记录警告，不判为失败；
+    兼容模式为精确重编码，超出容差才说明导出异常。
+    """
+    if actual_ms <= 0:
+        return True, f"输出时长校验失败：复测得到 {actual_ms}ms（异常）", ""
+
+    diff = actual_ms - expected_ms
+    if abs(diff) <= duration_tolerance_ms(expected_ms, mode):
+        return False, "", ""
+
+    sign = "长" if diff > 0 else "短"
+    detail = (f"预期 {expected_ms / 1000:.2f}s，实际 {actual_ms / 1000:.2f}s"
+              f"（{sign} {abs(diff)}ms）")
+    if mode == ExportMode.FAST:
+        return False, "", (
+            f"输出时长与设定不一致：{detail}。快速模式为流复制，"
+            "裁剪点会吸附到最近关键帧，时长偏差属正常现象；"
+            "如需精确边界请改用兼容模式。"
+        )
+    return True, f"输出时长校验失败：{detail}（兼容模式应精确对齐，请检查导出日志）", ""
 
 
 def compute_compat_target(clips: List[ClipItem]) -> Tuple[int, int, int]:
@@ -570,8 +606,6 @@ def export_project(
                 result.log.append(f"[错误] {result.message}")
                 return result
 
-            tolerance = max(1500, expected_ms * 0.05) if mode == ExportMode.FAST \
-                else max(1000, expected_ms * 0.02)
             try:
                 info = probe_media(out_path, ffprobe_path=ffprobe_path,
                                    with_keyframe_interval=False)
@@ -581,12 +615,14 @@ def export_project(
                 result.log.append(f"[错误] {result.message}")
                 return result
 
-            if actual_ms <= 0 or abs(actual_ms - expected_ms) > tolerance:
-                result.message = (
-                    f"输出时长校验失败：预期 {expected_ms}ms，实际 {actual_ms}ms"
-                )
-                result.log.append(f"[错误] {result.message}")
+            failed, err, warn = evaluate_duration(expected_ms, actual_ms, mode)
+            if failed:
+                result.message = err
+                result.log.append(f"[错误] {err}")
                 return result
+            if warn:
+                result.warnings.append(warn)
+                result.log.append(f"[提示] {warn}")
 
             result.status = STATUS_SUCCESS
             result.message = (
@@ -594,6 +630,8 @@ def export_project(
                 f"预期 {expected_ms / 1000:.2f}s，"
                 f"{info.audio_stream_count} 条音轨）"
             )
+            if result.warnings:
+                result.message += "\n\n提示：" + "\n".join(result.warnings)
             result.log.append(f"[成功] {result.message}")
             return result
 
