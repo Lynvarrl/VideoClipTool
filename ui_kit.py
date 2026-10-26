@@ -70,12 +70,29 @@ _QSS = Template(
         font-size: 13px;
     }
     QMainWindow { background: $bg; }
+    /* 标签一律透明：否则全局 QWidget 的纸色背景会在白色卡片上留下补丁 */
+    QLabel { background: transparent; }
+    /* 滚动容器的内容部件透明，让它融入所在卡片（否则透出/垫出杂色块） */
+    QScrollArea { background: transparent; border: none; }
+    QScrollArea > QWidget { background: transparent; }
+    QScrollArea > QWidget > QWidget { background: transparent; }
+    /* 分隔条及其子面板透明，否则纸色会盖住白色卡片 */
+    QSplitter { background: transparent; }
+    QSplitter > QWidget { background: transparent; }
+    /* 卡片内部分隔条的凹槽与卡片同色，只有悬停时提示可拖动 */
+    QSplitter#previewSplitter::handle:vertical { background: $surface; }
+    QSplitter#previewSplitter::handle:vertical:hover { background: $accent_soft2; }
+    QSlider { background: transparent; }
+    /* 卡片内的结构容器（预览舞台 / 折叠分区）不垫色 */
+    QWidget#previewStage, QWidget#collapsibleSection,
+    QWidget#sectionHeader, QWidget#audioPanel { background: transparent; }
 
     /* ---- 标题区 ---- */
     QLabel#appTitle {
         font-family: Georgia, 'Times New Roman', 'Source Han Serif SC',
                      'Songti SC', 'SimSun', serif;
-        font-size: 25px; font-weight: 600; color: $title; background: transparent;
+        /* 宋体没有粗体面，加粗会变成笔画粗细不一的仿粗体，保持常规字重 */
+        font-size: 25px; color: $title; background: transparent;
     }
     QLabel#appSubtitle {
         color: $text_muted; background: transparent; font-size: 12.5px;
@@ -83,7 +100,7 @@ _QSS = Template(
     QFrame#headerRule { background: $border; border: none; max-height: 1px; }
     QLabel#badge {
         background: $accent_soft2; color: $accent_deep; border-radius: 11px;
-        padding: 5px 13px; font-weight: 600; font-size: 12.5px;
+        padding: 5px 13px; font-weight: bold; font-size: 12.5px;
     }
     QLabel#muted { color: $text_muted; background: transparent; }
     QLabel#faint { color: $text_faint; background: transparent; font-style: italic; }
@@ -94,21 +111,22 @@ _QSS = Template(
     }
     QLabel#progressText { color: $text_muted; background: transparent; }
 
-    /* ---- 卡片 ---- */
+    /* ---- 卡片：标题放在卡片内部，不再骑在边框线上 ---- */
     QGroupBox {
         background: $surface; border: 1px solid $border; border-radius: 14px;
-        margin-top: 12px; padding: 13px 12px 11px 12px;
-        font-weight: 600; color: $title;
+        margin-top: 6px; padding: 35px 12px 11px 12px;
+        font-weight: bold; color: $title;
     }
     QGroupBox::title {
-        subcontrol-origin: margin; left: 16px; top: 0px; padding: 0 7px;
-        background: $surface; color: $title;
+        subcontrol-origin: padding; subcontrol-position: top left;
+        left: 14px; top: 8px; padding: 0;
+        background: transparent; color: $title;
     }
 
     /* ---- 按钮 ---- */
     QPushButton {
         background: $surface; border: 1px solid $border_strong; border-radius: 9px;
-        padding: 7px 15px; color: $text; font-weight: 500;
+        padding: 7px 15px; color: $text;
     }
     QPushButton:hover { background: $surface_alt; border-color: $accent_line; }
     QPushButton:pressed { background: $accent_soft; }
@@ -116,7 +134,7 @@ _QSS = Template(
         color: $text_faint; background: $surface_alt; border-color: $border;
     }
     QPushButton#primary {
-        background: $accent; color: #FFFFFF; border: 1px solid $accent; font-weight: 600;
+        background: $accent; color: #FFFFFF; border: 1px solid $accent; font-weight: bold;
     }
     QPushButton#primary:hover { background: $accent_hover; border-color: $accent_hover; }
     QPushButton#primary:pressed { background: $accent_press; border-color: $accent_press; }
@@ -151,7 +169,7 @@ _QSS = Template(
     }
     QHeaderView::section {
         background: $header_bg; color: $text_muted; border: none;
-        border-bottom: 1px solid $border; padding: 9px 8px; font-weight: 600;
+        border-bottom: 1px solid $border; padding: 9px 8px; font-weight: bold;
     }
     QTableWidget::item { padding: 6px 8px; }
     QTableWidget::item:selected { background: $accent_soft; color: $accent_deep; }
@@ -193,7 +211,7 @@ _QSS = Template(
 
     /* ---- 可折叠分区 ---- */
     QLabel#sectionTitle {
-        color: $text_muted; background: transparent; font-weight: 600;
+        color: $text_muted; background: transparent; font-weight: bold;
     }
     QToolButton#collapseBtn {
         background: transparent; border: none; padding: 0; color: $text_muted;
@@ -323,6 +341,7 @@ class PreviewSurface(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("previewStage")
         self._aspect = 16.0 / 9.0
 
         outer = QHBoxLayout(self)
@@ -438,7 +457,9 @@ class CollapsibleSection(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
 
+        self.setObjectName("collapsibleSection")
         head = QWidget()
+        head.setObjectName("sectionHeader")
         head_lay = QHBoxLayout(head)
         head_lay.setContentsMargins(0, 0, 0, 0)
         head_lay.setSpacing(4)

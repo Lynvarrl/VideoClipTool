@@ -412,6 +412,7 @@ class MainWindow(QMainWindow):
         self.split_preview = PolicySplitter(
             Qt.Orientation.Vertical, second_max_ratio=0.58
         )
+        self.split_preview.setObjectName("previewSplitter")
         self.split_preview.setChildrenCollapsible(False)
         self.split_preview.addWidget(self.preview_surface)
         self.split_preview.addWidget(scroll)
@@ -476,6 +477,7 @@ class MainWindow(QMainWindow):
 
         # ---- 音频：音轨 / 输出设备（次要控件，默认收起；多音轨时自动展开）----
         audio_box = QWidget()
+        audio_box.setObjectName("audioPanel")
         audio_lay = QVBoxLayout(audio_box)
         audio_lay.setContentsMargins(0, 0, 0, 0)
         audio_lay.setSpacing(6)
