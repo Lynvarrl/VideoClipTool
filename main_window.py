@@ -14,7 +14,7 @@ import os
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import QLocale, Qt, QTime, QUrl
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QKeySequence, QShortcut
 from PySide6.QtMultimedia import (
     QAudioDevice,
     QAudioOutput,
@@ -22,13 +22,14 @@ from PySide6.QtMultimedia import (
     QMediaMetaData,
     QMediaPlayer,
 )
-from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -39,8 +40,10 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTimeEdit,
@@ -48,9 +51,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui_kit import (
+    CollapsibleSection,
+    PolicySplitter,
+    PreviewSurface,
+    PreviewZoomPage,
+    app_stylesheet,
+)
+
 from ffmpeg_service import (
     STATUS_CANCELLED,
-    STATUS_FAILED,
     STATUS_SUCCESS,
     validate_fast_mode,
 )
@@ -140,7 +150,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("视频裁剪拼接工具")
-        self.resize(1120, 900)
+        # 初始尺寸在 _init_window_geometry() 中按屏幕可用区域计算
 
         # ---- 状态 ----
         self._sources: Dict[str, MediaInfo] = {}
@@ -185,17 +195,35 @@ class MainWindow(QMainWindow):
         self._update_export_buttons()
         self.setAcceptDrops(True)
         self.lbl_preview.setText("导入视频后可在此预览打点。")
+        self.statusBar().showMessage(
+            "提示：Ctrl+` 放大预览　·　拖动画面下方分隔条可调整预览区大小", 10000
+        )
 
     # ------------------------------------------------------------------
     # UI 构建
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(18, 14, 18, 12)
-        root.setSpacing(10)
+        # 中央是堆栈：第 0 页正常工作区，第 1 页放大预览（Ctrl+` 切换）
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.work_page = self._build_work_page()
+        self.zoom_page = PreviewZoomPage()
+        self.zoom_page.exit_requested.connect(self._exit_preview_zoom)
+        self.stack.addWidget(self.work_page)
+        self.stack.addWidget(self.zoom_page)
+
+        self.edit_dir.textEdited.connect(self._on_output_dir_edited)
+        self.edit_name.textEdited.connect(self._on_output_name_edited)
+
+        self._build_menu()
+        self._init_window_geometry()
+
+    def _build_work_page(self) -> QWidget:
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(18, 13, 18, 11)
+        root.setSpacing(9)
 
         title = QLabel("视频裁剪拼接工具")
         title.setObjectName("appTitle")
@@ -207,8 +235,13 @@ class MainWindow(QMainWindow):
         subtitle.setWordWrap(True)
         root.addWidget(title)
         root.addWidget(subtitle)
+        rule = QFrame()
+        rule.setObjectName("headerRule")
+        rule.setFrameShape(QFrame.Shape.HLine)
+        root.addWidget(rule)
 
         toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
         self.btn_add_video = QPushButton("添加视频…")
         self.btn_add_video.setObjectName("primary")
         self.btn_delete = QPushButton("删除片段")
@@ -222,28 +255,111 @@ class MainWindow(QMainWindow):
         self.btn_down.clicked.connect(lambda: self._move_selected(1))
         toolbar.addStretch(1)
         self.lbl_total = QLabel()
-        self.lbl_total.setObjectName("totalLabel")
+        self.lbl_total.setObjectName("badge")
         toolbar.addWidget(self.lbl_total)
         root.addLayout(toolbar)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setChildrenCollapsible(False)
-        splitter.addWidget(self._build_source_panel())
-        splitter.addWidget(self._build_clip_panel())
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([400, 700])
-        root.addWidget(splitter, 1)
+        self.split_main = QSplitter(Qt.Orientation.Horizontal)
+        self.split_main.setChildrenCollapsible(False)
+        self.split_main.addWidget(self._build_source_panel())
+        self.split_main.addWidget(self._build_clip_panel())
+        self.split_main.setStretchFactor(0, 0)
+        self.split_main.setStretchFactor(1, 1)
+        self.split_main.setSizes([430, 720])
+        root.addWidget(self.split_main, 1)
 
         root.addWidget(self._build_output_group())
         root.addWidget(self._build_log_group())
+        return page
 
-        self.edit_dir.textEdited.connect(self._on_output_dir_edited)
-        self.edit_name.textEdited.connect(self._on_output_name_edited)
-
+    def _build_menu(self) -> None:
         menubar = self.menuBar()
+        file_menu = menubar.addMenu("文件")
+        act_add = file_menu.addAction("添加视频…")
+        act_add.setShortcut(QKeySequence("Ctrl+O"))
+        act_add.triggered.connect(self._browse_videos)
+
+        view_menu = menubar.addMenu("视图")
+        self.act_zoom = view_menu.addAction("放大预览")
+        self.act_zoom.setShortcut(QKeySequence("Ctrl+`"))
+        self.act_zoom.triggered.connect(self._toggle_preview_zoom)
+        view_menu.addSeparator()
+        self.act_log = view_menu.addAction("显示日志")
+        self.act_log.setCheckable(True)
+        self.act_log.setChecked(self.log_section.is_expanded())
+        self.act_log.triggered.connect(self.log_section.set_expanded)
+        self.log_section.toggled.connect(self.act_log.setChecked)
+
         help_menu = menubar.addMenu("帮助")
         help_menu.addAction("使用说明", self._show_help)
+
+        # Esc 退出放大预览（不与模态对话框冲突：对话框是独立活动窗口）
+        esc = QShortcut(QKeySequence("Escape"), self)
+        esc.setContext(Qt.ShortcutContext.WindowShortcut)
+        esc.activated.connect(self._exit_preview_zoom)
+
+    def _init_window_geometry(self) -> None:
+        """按屏幕可用区域决定初始尺寸，避免高度超出屏幕。
+
+        同时显式设定最小尺寸：让窗口可收缩的范围比"布局自然最小高度"更大。
+        """
+        screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        if avail is None:
+            self.resize(1120, 860)
+            return
+
+        want_w, want_h = 1180, 900
+        # 留出任务栏与窗口装饰的余量；小屏时按比例收缩（下限同样受屏幕约束）
+        max_w = int(avail.width() * 0.94)
+        max_h = avail.height() - 40
+        width = min(want_w, max_w)
+        width = max(width, min(720, max_w))
+        height = min(want_h, max_h)
+        height = max(height, min(560, max_h))
+        # 显式下限：让窗口可收缩的范围远大于布局的自然最小高度
+        self.setMinimumSize(720, 600)
+        self.resize(width, height)
+
+        # 仍然放不下时收起日志，进一步降低所需高度
+        if self.minimumSizeHint().height() > height:
+            self.log_section.set_expanded(False)
+
+        frame = self.frameGeometry()
+        frame.moveCenter(avail.center())
+        self.move(frame.topLeft())
+
+    # ------------------------------------------------------------------
+    # 预览放大（Ctrl+`）
+    # ------------------------------------------------------------------
+
+    def _toggle_preview_zoom(self) -> None:
+        self._set_preview_zoom(self.stack.currentIndex() != 1)
+
+    def _exit_preview_zoom(self) -> None:
+        self._set_preview_zoom(False)
+
+    def _set_preview_zoom(self, on: bool) -> None:
+        if on == (self.stack.currentIndex() == 1):
+            return
+        path = self.cmb_source.currentData() or ""
+        if on:
+            self.stack.setCurrentIndex(1)
+            self.player.setVideoOutput(self.zoom_page.video)
+            self.zoom_page.set_source_name(os.path.basename(path) if path else "")
+            self.statusBar().showMessage("放大预览中：按 Ctrl+` 或 Esc 退出", 8000)
+        else:
+            self.stack.setCurrentIndex(0)
+            self.player.setVideoOutput(self.video_view)
+            self.statusBar().showMessage("", 0)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        # 首次显示后布局才稳定，此时按策略分配一次预览/控制区的初始高度
+        self.split_preview.apply_policy()
+
+    def _is_preview_zoomed(self) -> bool:
+        return self.stack.currentIndex() == 1
 
     def _on_output_dir_edited(self, _text: str) -> None:
         self._output_dir_touched = True
@@ -275,15 +391,49 @@ class MainWindow(QMainWindow):
         src_actions.addStretch(1)
         glay.addLayout(src_actions)
 
-        # ---- 预览播放器 ----
-        self.video_view = QVideoWidget()
-        self.video_view.setMinimumHeight(110)
-        self.video_view.setMaximumHeight(150)
+        # ---- 预览画面（高度可拖动调整） ----
+        self.preview_surface = PreviewSurface()
+        self.video_view = self.preview_surface.video
         self.player.setVideoOutput(self.video_view)
-        glay.addWidget(self.video_view)
+        # 右上角「⤢」按钮与双击画面都能放大预览
+        self.preview_surface.zoom_requested.connect(self._toggle_preview_zoom)
 
+        # 控制区放进滚动容器：窗口变矮时控件不会被挤出可视区域
+        controls = self._build_preview_controls()
+        self.preview_controls = controls
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(controls)
+        scroll.setMinimumHeight(88)
+        self.preview_scroll = scroll
+
+        # 分隔条尺寸变化时按策略分配：控制区最多 58%，其余给画面
+        self.split_preview = PolicySplitter(
+            Qt.Orientation.Vertical, second_max_ratio=0.58
+        )
+        self.split_preview.setChildrenCollapsible(False)
+        self.split_preview.addWidget(self.preview_surface)
+        self.split_preview.addWidget(scroll)
+        # 用户手动拖过分隔条后，不再按策略自动分配
+        self.split_preview.splitterMoved.connect(
+            lambda *_: setattr(self.split_preview, "user_adjusted", True)
+        )
+        glay.addWidget(self.split_preview, 1)
+
+        panel.layout().addWidget(group)
+        return panel
+
+    def _build_preview_controls(self) -> QWidget:
+        """预览播放器下方的控制区（播放/打点/音轨/源信息）。"""
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 2, 0, 0)
+        lay.setSpacing(6)
+
+        # 播放控制：帧/秒步进 + 播放 + 静音 + 音量
         ctl = QHBoxLayout()
-        ctl.setSpacing(6)
+        ctl.setSpacing(5)
         self.btn_frame_back = QPushButton("◀帧")
         self.btn_sec_back = QPushButton("◀1秒")
         self.btn_play = QPushButton("▶ 播放")
@@ -303,8 +453,15 @@ class MainWindow(QMainWindow):
         self.btn_frame_fwd.clicked.connect(lambda: self._step(1))
         self.btn_play.clicked.connect(self._toggle_play)
         self.player.playbackStateChanged.connect(self._on_playback_state)
-        glay.addLayout(ctl)
+        lay.addLayout(ctl)
 
+        # 进度条与时间码合成一行：当前时刻 — 进度 — 总时长
+        seek_row = QHBoxLayout()
+        seek_row.setSpacing(8)
+        self.lbl_current = QLabel("00:00:00.000")
+        self.lbl_current.setObjectName("timecode")
+        self.lbl_duration = QLabel("00:00:00.000")
+        self.lbl_duration.setObjectName("timecode")
         self.scrub = QSlider(Qt.Orientation.Horizontal)
         self.scrub.setRange(0, 0)
         self.scrub.sliderPressed.connect(self._on_scrub_pressed)
@@ -312,19 +469,17 @@ class MainWindow(QMainWindow):
         self.scrub.sliderMoved.connect(self._on_scrub_moved)
         self.player.positionChanged.connect(self._on_position_changed)
         self.player.durationChanged.connect(self._on_duration_changed)
-        glay.addWidget(self.scrub)
+        seek_row.addWidget(self.lbl_current)
+        seek_row.addWidget(self.scrub, 1)
+        seek_row.addWidget(self.lbl_duration)
+        lay.addLayout(seek_row)
 
-        trow = QHBoxLayout()
-        self.lbl_current = QLabel("00:00:00.000")
-        self.lbl_current.setObjectName("timecode")
-        self.lbl_duration = QLabel("00:00:00.000")
-        self.lbl_duration.setObjectName("timecode")
-        trow.addWidget(self.lbl_current)
-        trow.addStretch(1)
-        trow.addWidget(self.lbl_duration)
-        glay.addLayout(trow)
+        # ---- 音频：音轨 / 输出设备（次要控件，默认收起；多音轨时自动展开）----
+        audio_box = QWidget()
+        audio_lay = QVBoxLayout(audio_box)
+        audio_lay.setContentsMargins(0, 0, 0, 0)
+        audio_lay.setSpacing(6)
 
-        # ---- 音频：音轨选择 / 输出设备 / 静音 / 音量 ----
         track_row = QHBoxLayout()
         track_row.setSpacing(6)
         track_row.addWidget(QLabel("音轨"))
@@ -333,17 +488,17 @@ class MainWindow(QMainWindow):
         self.cmb_audio_track.setEnabled(False)
         track_row.addWidget(self.cmb_audio_track, 1)
         self.btn_mute = QPushButton("静音")
-        self.btn_mute.setFixedWidth(72)
+        self.btn_mute.setFixedWidth(68)
         self.btn_mute.setCheckable(False)
         self.btn_mute.setToolTip("静音/取消静音")
         self.sld_volume = QSlider(Qt.Orientation.Horizontal)
         self.sld_volume.setRange(0, 100)
         self.sld_volume.setValue(80)
-        self.sld_volume.setFixedWidth(96)
+        self.sld_volume.setFixedWidth(88)
         self.sld_volume.setToolTip("预览音量")
         track_row.addWidget(self.btn_mute)
         track_row.addWidget(self.sld_volume)
-        glay.addLayout(track_row)
+        audio_lay.addLayout(track_row)
 
         device_row = QHBoxLayout()
         device_row.setSpacing(6)
@@ -351,23 +506,28 @@ class MainWindow(QMainWindow):
         self.cmb_audio_device = QComboBox()
         self.cmb_audio_device.setToolTip("选择预览声音从哪个扬声器/耳机输出")
         device_row.addWidget(self.cmb_audio_device, 1)
-        glay.addLayout(device_row)
+        audio_lay.addLayout(device_row)
+
+        self.audio_section = CollapsibleSection(
+            "音轨 / 音量 / 输出设备", audio_box, collapsed=True
+        )
+        lay.addWidget(self.audio_section)
 
         self.lbl_preview = QLabel()
-        self.lbl_preview.setObjectName("previewHint")
+        self.lbl_preview.setObjectName("faint")
         self.lbl_preview.setWordWrap(True)
-        self.lbl_preview.setMaximumHeight(20)
-        glay.addWidget(self.lbl_preview)
+        self.lbl_preview.setMaximumHeight(30)
+        lay.addWidget(self.lbl_preview)
 
         self.lbl_source_info = QLabel()
         self.lbl_source_info.setObjectName("muted")
         self.lbl_source_info.setWordWrap(True)
         self.lbl_source_info.setMaximumHeight(46)
-        glay.addWidget(self.lbl_source_info)
+        lay.addWidget(self.lbl_source_info)
 
         # ---- 入点 / 出点（毫秒级时间控件 + 一键打点） ----
-        glay.addSpacing(4)
         inrow = QHBoxLayout()
+        inrow.setSpacing(6)
         inrow.addWidget(QLabel("入点"))
         self.te_in = QTimeEdit()
         self.te_in.setDisplayFormat("HH:mm:ss.zzz")
@@ -378,7 +538,7 @@ class MainWindow(QMainWindow):
         self.btn_mark_in.clicked.connect(lambda: self._set_mark_in())
         inrow.addWidget(self.te_in, 1)
         inrow.addWidget(self.btn_mark_in)
-        glay.addLayout(inrow)
+        lay.addLayout(inrow)
 
         outrow = QHBoxLayout()
         outrow.addWidget(QLabel("出点"))
@@ -394,15 +554,14 @@ class MainWindow(QMainWindow):
         self.btn_mark_out.clicked.connect(lambda: self._set_mark_out())
         outrow.addWidget(self.te_out, 1)
         outrow.addWidget(self.btn_mark_out)
-        glay.addLayout(outrow)
+        lay.addLayout(outrow)
 
         self.btn_add_clip = QPushButton("＋ 添加片段")
         self.btn_add_clip.setObjectName("primary")
         self.btn_add_clip.clicked.connect(self._add_clip)
-        glay.addWidget(self.btn_add_clip)
-        glay.addStretch(1)
-        panel.layout().addWidget(group)
-        return panel
+        lay.addWidget(self.btn_add_clip)
+        lay.addStretch(1)
+        return box
 
     def _build_clip_panel(self) -> QWidget:
         panel = QWidget()
@@ -436,9 +595,10 @@ class MainWindow(QMainWindow):
     def _build_output_group(self) -> QWidget:
         group = QGroupBox("输出设置")
         lay = QVBoxLayout(group)
-        lay.setSpacing(6)
+        lay.setSpacing(7)
 
         row1 = QHBoxLayout()
+        row1.setSpacing(8)
         row1.addWidget(QLabel("输出目录"))
         self.edit_dir = QLineEdit()
         self.edit_dir.setPlaceholderText("选择输出目录…")
@@ -446,27 +606,21 @@ class MainWindow(QMainWindow):
         self.btn_browse.clicked.connect(self._browse_output_dir)
         row1.addWidget(self.edit_dir, 1)
         row1.addWidget(self.btn_browse)
+        row1.addSpacing(6)
+        row1.addWidget(QLabel("模式"))
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItem("快速模式（流复制）", ExportMode.FAST)
+        self.cmb_mode.addItem("兼容模式（重编码，边界精确）", ExportMode.COMPAT)
+        self.cmb_mode.setMinimumWidth(190)
+        row1.addWidget(self.cmb_mode)
         lay.addLayout(row1)
 
         row2 = QHBoxLayout()
+        row2.setSpacing(8)
         row2.addWidget(QLabel("文件名"))
         self.edit_name = QLineEdit(DEFAULT_OUTPUT_NAME)
-        row2.addWidget(self.edit_name, 1)
-        row2.addWidget(QLabel("模式"))
-        self.cmb_mode = QComboBox()
-        self.cmb_mode.addItem("快速模式（流复制，不重编码）", ExportMode.FAST)
-        self.cmb_mode.addItem("兼容模式（统一重编码，边界精确）", ExportMode.COMPAT)
-        row2.addWidget(self.cmb_mode)
-        lay.addLayout(row2)
-
-        row4 = QHBoxLayout()
-        self.lbl_progress = QLabel("0%")
-        self.lbl_progress.setObjectName("progressText")
-        self.lbl_progress.setMinimumWidth(110)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(False)
+        self.edit_name.setMinimumWidth(140)
+        row2.addWidget(self.edit_name)
         self.btn_export = QPushButton("开始导出")
         self.btn_export.setObjectName("primary")
         self.btn_export.clicked.connect(self._start_export)
@@ -474,154 +628,39 @@ class MainWindow(QMainWindow):
         self.btn_cancel.clicked.connect(self._cancel_export)
         self.btn_open_folder = QPushButton("打开输出文件夹")
         self.btn_open_folder.clicked.connect(self._open_output_folder)
-        row4.addWidget(self.lbl_progress)
-        row4.addWidget(self.progress, 1)
-        row4.addWidget(self.btn_export)
-        row4.addWidget(self.btn_cancel)
-        row4.addWidget(self.btn_open_folder)
-        lay.addLayout(row4)
+        row2.addWidget(self.btn_export)
+        row2.addWidget(self.btn_cancel)
+        row2.addWidget(self.btn_open_folder)
+        row2.addSpacing(6)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        row2.addWidget(self.progress, 1)
+        self.lbl_progress = QLabel("0%")
+        self.lbl_progress.setObjectName("progressText")
+        self.lbl_progress.setMinimumWidth(112)
+        row2.addWidget(self.lbl_progress)
+        lay.addLayout(row2)
         return group
 
     def _build_log_group(self) -> QWidget:
-        group = QGroupBox("日志")
-        lay = QVBoxLayout(group)
+        """日志区：可折叠（收起后显著降低窗口所需的最小高度）。"""
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(600)
-        self.log_view.setMaximumHeight(104)
+        self.log_view.setMinimumHeight(72)
+        self.log_view.setMaximumHeight(140)
         self.log_view.setFont(QFont("Consolas", 9))
-        lay.addWidget(self.log_view)
-        return group
+        self.log_section = CollapsibleSection("日志", self.log_view, collapsed=True)
+        return self.log_section
 
     # ------------------------------------------------------------------
-    # 样式（Claude 风格：暖纸色 + 陶土橙 + 衬线标题）
+    # 样式（Claude 风格：暖纸色 + 陶土橙 + 衬线标题；主题定义在 ui_kit）
     # ------------------------------------------------------------------
 
     def _apply_style(self) -> None:
-        self.setStyleSheet("""
-            QMainWindow, QWidget {
-                background: #F5F4EE; color: #3D3D3A;
-                font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
-                font-size: 9.5pt;
-            }
-            QLabel#appTitle {
-                font-family: Georgia, 'Times New Roman', 'STSong', 'SimSun', serif;
-                font-size: 23px; font-weight: 600; color: #2B2A27;
-                background: transparent;
-            }
-            QLabel#appSubtitle { color: #6A675E; background: transparent; }
-            QLabel#totalLabel {
-                color: #B05B3C; font-weight: 600; background: transparent;
-            }
-            QLabel#muted { color: #5F5C55; background: transparent; }
-            QLabel#previewHint { color: #8A867A; background: transparent; font-style: italic; }
-            QLabel#timecode {
-                color: #3D3D3A; font-family: Consolas, 'Courier New', monospace;
-                background: transparent;
-            }
-            QLabel#progressText { color: #5F5C55; background: transparent; }
-
-            QGroupBox {
-                background: #FFFFFF; border: 1px solid #E4E2D8;
-                border-radius: 12px; margin-top: 10px; padding: 12px 10px 10px 10px;
-                font-weight: 600; color: #3D3D3A;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin; left: 14px; top: 2px; padding: 0 6px;
-                background: #FFFFFF;
-            }
-
-            QPushButton {
-                background: #FFFFFF; border: 1px solid #D4D1C4; border-radius: 8px;
-                padding: 7px 14px; color: #3D3D3A; font-weight: 500;
-            }
-            QPushButton:hover { background: #F7F5EE; border-color: #C9C5B4; }
-            QPushButton:pressed { background: #EFEDE4; }
-            QPushButton:disabled {
-                color: #A39F92; background: #F3F2EC; border-color: #E6E4DA;
-            }
-            QPushButton#primary {
-                background: #D97757; color: #FFFFFF; border: 1px solid #D97757;
-                font-weight: 600;
-            }
-            QPushButton#primary:hover { background: #C96A49; border-color: #C96A49; }
-            QPushButton#primary:pressed { background: #B85C3D; border-color: #B85C3D; }
-            QPushButton#primary:disabled {
-                background: #E7D3C8; border-color: #E7D3C8; color: #F2E4DC;
-            }
-
-            QLineEdit, QComboBox, QTimeEdit, QPlainTextEdit {
-                background: #FFFFFF; border: 1px solid #D4D1C4; border-radius: 8px;
-                padding: 6px 9px; color: #3D3D3A; selection-background-color: #F0D6CA;
-                selection-color: #3D3D3A;
-            }
-            QLineEdit:focus, QComboBox:focus, QTimeEdit:focus, QPlainTextEdit:focus {
-                border: 1px solid #D97757;
-            }
-            QLineEdit:disabled, QComboBox:disabled, QTimeEdit:disabled {
-                background: #F3F2EC; color: #6A675E;
-            }
-            QComboBox::drop-down { border: none; width: 22px; }
-            QComboBox QAbstractItemView {
-                background: #FFFFFF; border: 1px solid #D4D1C4;
-                selection-background-color: #F0D6CA; selection-color: #3D3D3A;
-            }
-
-            QTableWidget {
-                background: #FFFFFF; border: 1px solid #E4E2D8; border-radius: 10px;
-                gridline-color: #EDEBE2; color: #3D3D3A; alternate-background-color: #FAF9F4;
-            }
-            QHeaderView::section {
-                background: #F0EEE6; color: #5F5C55; border: none;
-                border-bottom: 1px solid #E4E2D8; padding: 8px; font-weight: 600;
-            }
-            QTableWidget::item { padding: 5px 6px; }
-            QTableWidget::item:selected {
-                background: #F6E3D8; color: #8A4128;
-            }
-
-            QProgressBar {
-                border: 1px solid #E0DECF; border-radius: 7px; background: #ECEAE0;
-                min-height: 14px;
-            }
-            QProgressBar::chunk {
-                background: #D97757; border-radius: 6px;
-            }
-
-            QSlider::groove:horizontal {
-                height: 4px; background: #E4E2D8; border-radius: 2px;
-            }
-            QSlider::sub-page:horizontal {
-                background: #D97757; border-radius: 2px;
-            }
-            QSlider::handle:horizontal {
-                width: 14px; height: 14px; margin: -6px 0;
-                background: #FFFFFF; border: 2px solid #D97757; border-radius: 9px;
-            }
-            QSlider::handle:horizontal:hover { background: #D97757; }
-
-            QVideoWidget { background: #1F1E1B; border: 1px solid #E4E2D8; border-radius: 10px; }
-
-            QMenuBar { background: transparent; color: #3D3D3A; }
-            QMenuBar::item { background: transparent; padding: 4px 10px; border-radius: 6px; }
-            QMenuBar::item:selected { background: #F0D6CA; }
-            QMenu { background: #FFFFFF; border: 1px solid #D4D1C4; border-radius: 8px; }
-            QMenu::item { padding: 6px 22px; border-radius: 6px; }
-            QMenu::item:selected { background: #F6E3D8; color: #8A4128; }
-
-            QStatusBar { background: #EFEDE4; color: #5F5C55; }
-            QToolTip {
-                background: #3D3D3A; color: #F5F4EE; border: none; padding: 4px 8px;
-            }
-            QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-            QScrollBar::handle:vertical { background: #D4D1C4; border-radius: 5px; min-height: 30px; }
-            QScrollBar::handle:vertical:hover { background: #BDB9A9; }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-            QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
-            QScrollBar::handle:horizontal { background: #D4D1C4; border-radius: 5px; min-width: 30px; }
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
-            QDialog { background: #F5F4EE; }
-        """)
+        self.setStyleSheet(app_stylesheet())
 
     # ------------------------------------------------------------------
     # 输出目录 / 拖拽
@@ -780,6 +819,12 @@ class MainWindow(QMainWindow):
             )
         self.lbl_source_info.setText("\n".join(lines))
 
+        # 预览画面按源宽高比取宽，避免被拉成又宽又扁的黑条
+        self.preview_surface.set_aspect(media.width, media.height)
+        # 多音轨时展开音频分区，方便切换配音
+        if media.audio_stream_count > 1:
+            self.audio_section.set_expanded(True)
+
         # 时间控件范围与源时长同步（超过 24h 的部分受 QTime 限制，需钳制避免回绕）
         cap = min(media.duration_ms, MAX_QTIME_MS)
         for te in (self.te_in, self.te_out):
@@ -909,6 +954,8 @@ class MainWindow(QMainWindow):
         for i, meta in enumerate(tracks):
             combo.addItem(self._track_label(i, meta), i)
         combo.setEnabled(len(tracks) > 1)
+        if len(tracks) > 1:
+            self.audio_section.set_expanded(True)
         active = self.player.activeAudioTrack()
         if tracks:
             if active < 0:
@@ -1226,6 +1273,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.lbl_progress.setText("0%")
         self.log_view.clear()
+        self.log_section.set_expanded(True)  # 导出时确保日志可见
         self.log_view.appendPlainText("===== 开始导出 =====")
         self.btn_open_folder.setEnabled(False)
         self._update_export_buttons()
@@ -1299,9 +1347,15 @@ class MainWindow(QMainWindow):
             "4. 双击片段行中的入点/出点可修改；用「删除/上移/下移」整理顺序；\n"
             "5. 选择输出目录与文件名，选择模式后点击「开始导出」；\n"
             "6. 导出中可随时「取消」，临时文件会被清理。\n\n"
+            "预览画面：\n"
+            "• 拖动画面下方的分隔条可调整预览区大小；\n"
+            "• 按 Ctrl+`（或点画面右上角 ⤢、双击画面）放大预览，Esc 退出；\n"
+            "• 左右面板之间的分隔条可拖动，调整源面板与片段列表的宽度比例。\n\n"
+            "快捷键：Ctrl+O 添加视频　Ctrl+` 放大预览　Esc 退出放大\n\n"
             "模式说明：\n"
             "• 快速模式：流复制（-c copy），速度快、不损失画质，"
-            "但裁剪点受关键帧限制，不保证任意毫秒都精确；\n"
+            "但裁剪点受关键帧限制，不保证任意毫秒都精确，输出时长与设定值可能有偏差"
+            "（属正常现象，程序只提示不报错）；\n"
             "• 兼容模式：统一分辨率/帧率/像素格式/音频参数后重编码，"
             "时间边界精确，但速度较慢。",
         )

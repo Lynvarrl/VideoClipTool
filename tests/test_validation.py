@@ -5,10 +5,19 @@ import pytest
 from ffmpeg_service import (
     compute_compat_audio_tracks,
     compute_compat_target,
+    duration_tolerance_ms,
+    evaluate_duration,
     even_up,
     validate_fast_mode,
 )
-from models import AudioStreamInfo, ClipItem, MediaInfo, Project, TimeParseError
+from models import (
+    AudioStreamInfo,
+    ClipItem,
+    ExportMode,
+    MediaInfo,
+    Project,
+    TimeParseError,
+)
 
 
 def _audio(n=1, codec="aac", sample_rate=44100, channels=2):
@@ -227,3 +236,43 @@ class TestProjectValidation:
         p2 = Project(clips=[_clip(0, 1000, _media(has_audio=True)),
                             _clip(0, 1000, _media(has_audio=False))])
         assert not p2.has_audio_consistency
+
+
+class TestEvaluateDuration:
+    """输出时长校验：快速模式偏差属正常现象，只提示不判失败。"""
+
+    def test_fast_within_tolerance_is_clean(self):
+        failed, err, warn = evaluate_duration(10_000, 10_800, ExportMode.FAST)
+        assert not failed and not err and not warn
+
+    def test_fast_large_deviation_only_warns(self):
+        """回归：流复制吸附关键帧导致时长偏差，不应判为导出失败。"""
+        failed, err, warn = evaluate_duration(10_000, 18_000, ExportMode.FAST)
+        assert not failed, "快速模式时长偏差不应导致失败"
+        assert err == ""
+        assert "正常现象" in warn
+        assert "18.00s" in warn and "10.00s" in warn
+
+    def test_fast_shorter_output_only_warns(self):
+        failed, _err, warn = evaluate_duration(20_000, 12_000, ExportMode.FAST)
+        assert not failed and warn
+
+    def test_compat_within_tolerance_is_clean(self):
+        failed, err, warn = evaluate_duration(10_000, 10_100, ExportMode.COMPAT)
+        assert not failed and not err and not warn
+
+    def test_compat_large_deviation_fails(self):
+        failed, err, warn = evaluate_duration(10_000, 18_000, ExportMode.COMPAT)
+        assert failed and err and not warn
+
+    def test_zero_duration_always_fails(self):
+        for mode in ExportMode.ALL:
+            failed, err, _warn = evaluate_duration(10_000, 0, mode)
+            assert failed and err
+
+    def test_tolerance_scales_with_duration(self):
+        # 容差随总时长放大，长视频不会因几百毫秒误差被判失败
+        assert duration_tolerance_ms(1000, ExportMode.FAST) == 1500
+        assert duration_tolerance_ms(100_000, ExportMode.FAST) == 5000
+        assert duration_tolerance_ms(1000, ExportMode.COMPAT) == 1000
+        assert duration_tolerance_ms(100_000, ExportMode.COMPAT) == 2000
