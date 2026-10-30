@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from string import Template
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
 from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -504,6 +504,53 @@ class PolicySplitter(QSplitter):
         if len(current) == 2 and abs(current[0] - first) <= 1:
             return
         self.setSizes([first, second])
+
+
+class ShiftWatcher(QObject):
+    """感知 Shift 是否按住（装在 QApplication 上的事件过滤器）。
+
+    为什么不用控件级按键事件：焦点可能落在时间控件、片段列表、音量滑块上，
+    Shift 按下的事件只发给焦点控件，未必冒泡到主窗口；装在应用上则与焦点无关。
+
+    窗口失活或应用切到后台时会复位：这两种情况收不到 KeyRelease，
+    状态会一直卡在"按住"，按钮标签就永远显示放大后的步长。
+    """
+
+    changed = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._down = False
+
+    def is_down(self) -> bool:
+        return self._down
+
+    def set_down(self, down: bool) -> None:
+        down = bool(down)
+        if down == self._down:
+            return
+        self._down = down
+        self.changed.emit(down)
+
+    def attach(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def detach(self) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        kind = event.type()
+        if kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Shift:
+            self.set_down(True)
+        elif kind == QEvent.Type.KeyRelease and event.key() == Qt.Key.Key_Shift:
+            self.set_down(False)
+        elif kind in (QEvent.Type.WindowDeactivate, QEvent.Type.ApplicationDeactivate):
+            self.set_down(False)
+        return False
 
 
 class NavBar(QWidget):
