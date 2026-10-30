@@ -2,7 +2,8 @@
 
 交互要点：
   - 拖拽或点击导入多个源视频（后台探测媒体信息）；
-  - 内嵌预览播放器：播放/暂停、拖动进度条、±1 秒/±1 帧步进，一键设入点/出点；
+  - 内嵌预览播放器：播放/暂停、拖动进度条、±1 秒/±1 帧步进（按住 Shift 秒步进变 10 秒），
+    一键设入点/出点；
   - 入点/出点使用毫秒级时间控件（QTimeEdit，HH:mm:ss.zzz），无需手敲格式；
   - 双击片段行中的入点/出点可修改；删除/上移/下移片段；
   - 输出设置（目录、文件名、模式）+ 进度/日志/取消；成功/失败/取消三态明确区分。
@@ -59,6 +60,7 @@ from ui_kit import (
     PolicySplitter,
     PreviewSurface,
     PreviewZoomPage,
+    ShiftWatcher,
     app_stylesheet,
     font_status_text,
 )
@@ -102,6 +104,10 @@ MAX_QTIME_MS = 24 * 3600_000 - 1
 # 视为“未自定义”的默认输出文件名
 DEFAULT_OUTPUT_NAME = "output.mp4"
 OUTPUT_SUFFIX = "_拼接"
+
+# 预览区的秒步进：常规 1 秒，按住 Shift 放大 10 倍（长视频里定位更快）
+STEP_SEC_MS = 1000
+STEP_SEC_FAST_MS = 10_000
 
 
 def ms_to_qtime(ms: int) -> QTime:
@@ -481,24 +487,38 @@ class MainWindow(QMainWindow):
         ctl = QHBoxLayout()
         ctl.setSpacing(5)
         self.btn_frame_back = QPushButton("◀帧")
-        self.btn_sec_back = QPushButton("◀1秒")
+        self.btn_sec_back = QPushButton()
         self.btn_play = QPushButton("▶ 播放")
         self.btn_play.setObjectName("primary")
-        self.btn_sec_fwd = QPushButton("1秒▶")
+        self.btn_sec_fwd = QPushButton()
         self.btn_frame_fwd = QPushButton("帧▶")
         self.btn_frame_back.setToolTip("后退一帧")
-        self.btn_sec_back.setToolTip("后退 1 秒")
-        self.btn_sec_fwd.setToolTip("前进 1 秒")
         self.btn_frame_fwd.setToolTip("前进一帧")
+        # 秒按钮文字在「1秒 / 10秒」之间切换：宽度先锁定成最宽那档，
+        # 否则按住 Shift 时整行控件会因为文字变长而抖动
+        widest = 0
+        for text in ("◀1秒", "◀10秒", "1秒▶", "10秒▶"):
+            self.btn_sec_fwd.setText(text)
+            widest = max(widest, self.btn_sec_fwd.sizeHint().width())
+        self.btn_sec_fwd.setText("")
+        for btn in (self.btn_sec_back, self.btn_sec_fwd):
+            btn.setFixedWidth(widest)
         for b in (self.btn_frame_back, self.btn_sec_back, self.btn_play,
                   self.btn_sec_fwd, self.btn_frame_fwd):
             ctl.addWidget(b)
         self.btn_frame_back.clicked.connect(lambda: self._step(-1))
-        self.btn_sec_back.clicked.connect(lambda: self._step(-1000))
-        self.btn_sec_fwd.clicked.connect(lambda: self._step(1000))
+        # 秒步进：按住 Shift 放大到 10 秒（点击瞬间再核一次修饰键，见 _sec_step）
+        self.btn_sec_back.clicked.connect(lambda: self._step(-self._sec_step()))
+        self.btn_sec_fwd.clicked.connect(lambda: self._step(self._sec_step()))
         self.btn_frame_fwd.clicked.connect(lambda: self._step(1))
         self.btn_play.clicked.connect(self._toggle_play)
         self.player.playbackStateChanged.connect(self._on_playback_state)
+
+        # Shift 状态全局监听，按钮文字随按住与否切换（给"我按对了"的即时反馈）
+        self.shift_watch = ShiftWatcher(self)
+        self.shift_watch.changed.connect(self._apply_sec_step_labels)
+        self.shift_watch.attach()
+        self._apply_sec_step_labels()
         lay.addLayout(ctl)
 
         # 进度条与时间码合成一行：当前时刻 — 进度 — 总时长
@@ -933,6 +953,33 @@ class MainWindow(QMainWindow):
         playing = state == QMediaPlayer.PlaybackState.PlayingState
         self.btn_play.setText("⏸ 暂停" if playing else "▶ 播放")
 
+    def _shift_active(self) -> bool:
+        """Shift 步进是否生效：全局监听状态 或 点击瞬间的真实修饰键。
+
+        两者取"或"是有意的：监听负责驱动按钮文字（不需要焦点），
+        而真实修饰键负责"按下去真按到了"这一事实——万一监听漏了
+        （例如按下 Shift 的同时窗口切走再切回），动作仍然正确。
+        """
+        if self.shift_watch.is_down():
+            return True
+        return bool(
+            QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier
+        )
+
+    def _sec_step(self) -> int:
+        """当前秒步进：按住 Shift 时 10 秒，否则 1 秒。"""
+        return STEP_SEC_FAST_MS if self._shift_active() else STEP_SEC_MS
+
+    def _apply_sec_step_labels(self, *_args) -> None:
+        """按钮文字/提示跟当前 Shift 状态一致。"""
+        fast = self._shift_active()
+        seconds = (STEP_SEC_FAST_MS if fast else STEP_SEC_MS) // 1000
+        other = (STEP_SEC_MS if fast else STEP_SEC_FAST_MS) // 1000
+        self.btn_sec_back.setText(f"◀{seconds}秒")
+        self.btn_sec_fwd.setText(f"{seconds}秒▶")
+        self.btn_sec_back.setToolTip(f"后退 {seconds} 秒（按住 Shift 改为 {other} 秒）")
+        self.btn_sec_fwd.setToolTip(f"前进 {seconds} 秒（按住 Shift 改为 {other} 秒）")
+
     def _step(self, delta_ms: int) -> None:
         if self.player.duration() <= 0:
             return
@@ -970,8 +1017,8 @@ class MainWindow(QMainWindow):
         if error == QMediaPlayer.Error.NoError:
             return
         self.lbl_preview.setText(
-            f"无法预览该文件（系统解码器可能不支持此格式）。不影响导出，"
-            f"仍可直接在下方时间控件中输入入点/出点。"
+            "无法预览该文件（系统解码器可能不支持此格式）。不影响导出，"
+            "仍可直接在下方时间控件中输入入点/出点。"
         )
 
     # ---- 预览音频：音轨 / 输出设备 / 音量 ----
@@ -1398,7 +1445,9 @@ class MainWindow(QMainWindow):
             "• 拖动画面下方的分隔条可调整预览区大小；\n"
             "• 按 Ctrl+`（或点画面右上角 ⤢、双击画面）放大预览，Esc 退出；\n"
             "• 左右面板之间的分隔条可拖动，调整源面板与片段列表的宽度比例。\n\n"
-            "快捷键：Ctrl+O 添加视频　Ctrl+` 放大预览　Esc 退出放大\n\n"
+            "快捷键：Ctrl+O 添加视频　Ctrl+` 放大预览　Esc 退出放大\n"
+            "预览步进：◀帧/帧▶ 逐帧，◀1秒/1秒▶ 按秒；"
+            "按住 Shift 再点秒按钮，步长变为 10 秒（长视频里定位更快）\n\n"
             + font_status_text() + "\n\n"
             "模式说明：\n"
             "• 快速模式：流复制（-c copy），速度快、不损失画质，"
@@ -1436,6 +1485,11 @@ class MainWindow(QMainWindow):
                     return
                 self.compress_page.stop_all()
             self.compress_page.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        # 应用级事件过滤器随窗口一起摘掉，避免残留对象继续收事件
+        try:
+            self.shift_watch.detach()
         except Exception:  # noqa: BLE001
             pass
         event.accept()
