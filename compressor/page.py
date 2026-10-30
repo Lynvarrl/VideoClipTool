@@ -1568,12 +1568,43 @@ class CompressorPage(QWidget):
     def log(self, text: str):
         self.txt_log.appendPlainText(text)
 
+    def _wait_for_probe_threads(self, msec: int = 1500):
+        """等待后台探测线程结束。
+
+        进程/窗口退出时若 ffprobe 线程仍在运行，Qt 会在销毁时崩溃
+        （Windows 上表现为退出码 0xC0000409），因此退出前必须收尾。
+        """
+        for thread in (self.probe_thread, self.batch_probe):
+            if thread is None:
+                continue
+            try:
+                if thread.isRunning():
+                    thread.quit()
+                    thread.wait(msec)
+            except Exception:  # noqa: BLE001
+                pass
+
     def shutdown(self):
-        """宿主退出前调用：保存上次配置（原 closeEvent 的行为）。"""
+        """宿主退出前调用：停止后台探测、停任务并保存上次配置。"""
+        try:
+            self.batch_stop = True
+            if self.worker.is_running():
+                self.worker.cancel()
+            self._wait_for_probe_threads()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._save_last_config()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
+
+    def open_paths(self, paths):
+        """外部（命令行 / 拖到启动图标上）传入的视频：单个载入，多个进入队列。"""
+        paths = [str(p) for p in paths]
+        if len(paths) == 1:
+            self.load_input(paths[0])
+        elif paths:
+            self._add_to_queue(paths)
 
     def is_busy(self) -> bool:
         """是否有正在进行的转码（单任务或批量队列）。"""
@@ -1586,3 +1617,4 @@ class CompressorPage(QWidget):
             self.worker.cancel()
         except Exception:  # noqa: BLE001
             pass
+        self._wait_for_probe_threads()
