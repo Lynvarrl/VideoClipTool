@@ -403,6 +403,49 @@ _QSS = Template(
     }
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 
+    /* ---- 顶部导航（功能页切换） ---- */
+    QPushButton#navItem {
+        background: transparent; border: none; border-radius: 9px;
+        padding: 7px 18px; color: $text_muted;
+    }
+    QPushButton#navItem:hover { background: $accent_soft; color: $text; }
+    QPushButton#navItem:checked {
+        background: $accent; color: #FFFFFF; font-weight: $w_strong;
+    }
+
+    /* ---- 压片页 ---- */
+    /* 压片页卡片较多，用更紧凑的内边距，避免把页面撑得过长 */
+    QWidget#compressorPage QGroupBox {
+        margin-top: 4px; padding: 30px 12px 10px 12px;
+    }
+    QLabel#mediaInfo, QLabel#mediaInfoOk, QLabel#mediaInfoError {
+        border-radius: 8px; padding: 7px 9px;
+        font-family: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+        font-size: 12px;
+    }
+    QLabel#mediaInfo {
+        background: $surface_alt; border: 1px solid $border_strong; color: $text_muted;
+    }
+    QLabel#mediaInfoOk {
+        background: #F1F7EF; border: 1px solid #C6DEC2; color: #3C6B39;
+    }
+    QLabel#mediaInfoError {
+        background: #FBEFEC; border: 1px solid #E6C3BC; color: #9A3B2E;
+    }
+    QPlainTextEdit#cmdPreview {
+        background: $surface_alt; border: 1px solid $border; color: $text;
+        font-family: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+        font-size: 12px;
+    }
+    QPlainTextEdit#compressLog {
+        font-family: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+        font-size: 12px;
+    }
+    QLabel#stateIdle { color: $text_muted; }
+    QLabel#stateRun { color: #2F6FB3; font-weight: $w_strong; }
+    QLabel#stateOk { color: #2E7D4F; font-weight: $w_strong; }
+    QLabel#stateFail { color: #B23B2C; font-weight: $w_strong; }
+
     QDialog { background: $bg; }
     """
 )
@@ -461,6 +504,44 @@ class PolicySplitter(QSplitter):
         if len(current) == 2 and abs(current[0] - first) <= 1:
             return
         self.setSizes([first, second])
+
+
+class NavBar(QWidget):
+    """顶部分段导航：在主窗口里切换功能页（剪辑 / 压缩）。
+
+    选中项用强调色实心块，其余为幽灵按钮，Claude 风格的分段控件观感。
+    """
+
+    currentChanged = Signal(int)
+
+    def __init__(self, items, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.buttons: list[QPushButton] = []
+        for index, (text, tip) in enumerate(items):
+            btn = QPushButton(text)
+            btn.setObjectName("navItem")
+            btn.setCheckable(True)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _checked=False, i=index: self.select(i))
+            lay.addWidget(btn)
+            self.buttons.append(btn)
+        lay.addStretch(1)
+        self._index = -1
+        self.select(0)
+
+    def select(self, index: int) -> None:
+        if index == self._index:
+            return
+        self._index = index
+        for i, btn in enumerate(self.buttons):
+            btn.setChecked(i == index)
+        self.currentChanged.emit(index)
+
+    def current_index(self) -> int:
+        return self._index
 
 
 class VideoSurface(QVideoWidget):

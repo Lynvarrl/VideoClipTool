@@ -10,6 +10,7 @@ import sys
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from compressor import paths as compressor_paths
 from ffmpeg_service import FFMPEG_NAME
 from main_window import MainWindow
 from probe_service import FFPROBE_NAME
@@ -28,6 +29,12 @@ def main() -> int:
     app.setStyle("Fusion")
     # 界面字体：优先可变字体，可用时字重支持 100-900 无级调节
     app.setFont(build_ui_font(13))
+
+    # 压片模块的预设/配置目录；首次运行会从旧的独立压片工具迁移（不删原件）
+    compressor_paths.set_data_dir(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+    )
+    compressor_paths.migrate_legacy_files()
 
     gone = missing_tools()
     if gone:

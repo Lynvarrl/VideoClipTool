@@ -97,11 +97,11 @@ class TestPreviewZoom:
         window._toggle_preview_zoom()
         qapp.processEvents()
         assert window._is_preview_zoomed()
-        assert window.stack.currentIndex() == 1
+        assert window.stack.currentIndex() == window.page_zoom
         window._toggle_preview_zoom()
         qapp.processEvents()
         assert not window._is_preview_zoomed()
-        assert window.stack.currentIndex() == 0
+        assert window.stack.currentIndex() == window.page_clip
 
     def test_exit_is_idempotent(self, window):
         window._exit_preview_zoom()

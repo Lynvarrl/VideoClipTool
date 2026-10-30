@@ -30,3 +30,6 @@ vidclip_*/
 .idea/
 .DS_Store
 Thumbs.db
+
+# 压片模块的运行时配置（预设可迁移/重建）
+data/
