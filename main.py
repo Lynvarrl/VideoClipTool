@@ -1,12 +1,20 @@
-"""视频裁剪拼接工具 - 程序入口。
+"""视频裁剪拼接工具 - 程序入口（剪辑 + 压缩）。
 
-启动：python main.py
+启动方式：
+    python main.py                # 正常启动（可看控制台报错）
+    pythonw main.py               # 无控制台窗口
+    双击 启动.bat                  # 推荐，无黑框
+    python main.py D:/a.mp4 ...   # 传入视频：单个载入、多个加入压片队列
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
+import traceback
+from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -14,12 +22,38 @@ from compressor import paths as compressor_paths
 from ffmpeg_service import FFMPEG_NAME
 from main_window import MainWindow
 from probe_service import FFPROBE_NAME
-from ui_kit import build_ui_font, font_status_text
+from ui_kit import build_ui_font
 
 
 def missing_tools() -> list[str]:
     """返回 PATH 中缺失的命令名（ffmpeg / ffprobe）。"""
     return [name for name in (FFMPEG_NAME, FFPROBE_NAME) if shutil.which(name) is None]
+
+
+def crash_log_path() -> Path:
+    """崩溃日志位置：默认 <项目>/data/error.log。"""
+    return compressor_paths.data_dir() / "error.log"
+
+
+def log_crash(text: str) -> str:
+    """把异常堆栈追加到崩溃日志，返回日志路径（失败时返回空串）。
+
+    用 pythonw / 双击 .bat 启动时没有控制台，异常没有任何可见出口，
+    用户只会看到"什么也没发生"。所以这里落一份日志备查。
+    """
+    try:
+        path = crash_log_path()
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} =====\n")
+            fh.write(text)
+        return str(path)
+    except OSError:
+        return ""
+
+
+def _has_console() -> bool:
+    """当前解释器是否带控制台（python.exe 有，pythonw.exe 无）。"""
+    return not Path(sys.executable).name.lower().startswith("pythonw")
 
 
 def main() -> int:
@@ -48,9 +82,33 @@ def main() -> int:
         )
 
     window = MainWindow()
+
+    # 命令行/拖到图标上传入的视频文件：单个载入、多个进入压片队列
+    dropped = [a for a in sys.argv[1:] if Path(a).is_file()]
+    if dropped:
+        window.navbar.select(window.page_compress)
+        window.compress_page.open_paths(dropped)
+
     window.show()
     return app.exec()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except BaseException:
+        _tb = traceback.format_exc()
+        _log = log_crash(_tb)
+        # 无控制台时（双击 / pythonw）只能靠对话框把错误暴露出来
+        if not _has_console():
+            try:
+                _app = QApplication.instance() or QApplication([])
+                QMessageBox.critical(
+                    None, "程序启动失败",
+                    _tb[-1500:] + (f"\n\n完整日志：{_log}" if _log else ""),
+                )
+            except Exception:  # noqa: BLE001 - 对话框失败不能掩盖原始异常
+                pass
+        raise
