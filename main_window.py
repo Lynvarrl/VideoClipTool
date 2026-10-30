@@ -51,8 +51,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from compressor.page import CompressorPage
+from compressor.tools import missing_tools
 from ui_kit import (
     CollapsibleSection,
+    NavBar,
     PolicySplitter,
     PreviewSurface,
     PreviewZoomPage,
@@ -207,20 +210,58 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        # 中央是堆栈：第 0 页正常工作区，第 1 页放大预览（Ctrl+` 切换）
+        # 中央：顶部导航（常驻）+ 堆栈
+        # 堆栈页：0 = 剪辑工作区，1 = 压缩（压片）页，2 = 放大预览（Ctrl+`）
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(18, 13, 18, 11)
+        outer.setSpacing(9)
+
+        self.navbar = NavBar([
+            ("剪辑", "裁剪 / 拼接片段（Ctrl+` 可在剪辑页放大预览）"),
+            ("压缩", "单文件或批量转码压缩"),
+        ])
+        outer.addWidget(self.navbar)
+
         self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
+        outer.addWidget(self.stack, 1)
         self.work_page = self._build_work_page()
+        self.compress_page = self._build_compress_page()
         self.zoom_page = PreviewZoomPage()
         self.zoom_page.exit_requested.connect(self._exit_preview_zoom)
         self.stack.addWidget(self.work_page)
+        self.stack.addWidget(self.compress_page)
         self.stack.addWidget(self.zoom_page)
+        self.page_clip = self.stack.indexOf(self.work_page)
+        self.page_compress = self.stack.indexOf(self.compress_page)
+        self.page_zoom = self.stack.indexOf(self.zoom_page)
+        self.navbar.currentChanged.connect(self._on_nav_changed)
 
         self.edit_dir.textEdited.connect(self._on_output_dir_edited)
         self.edit_name.textEdited.connect(self._on_output_name_edited)
 
         self._build_menu()
         self._init_window_geometry()
+
+    def _build_compress_page(self) -> QWidget:
+        """压片（转码压缩）页：由 compressor 包提供，复用主窗口主题。"""
+        page = CompressorPage()
+        page.setObjectName("compressorPage")
+        gone = missing_tools()
+        if gone:
+            page.log(f"注意：未在 PATH 中找到 {'、'.join(gone)}，压片功能不可用，"
+                     "请先安装 FFmpeg 并加入 PATH。")
+            self.statusBar().showMessage(
+                f"压片功能不可用：未找到 {'、'.join(gone)}", 12000
+            )
+        return page
+
+    def _on_nav_changed(self, index: int) -> None:
+        """导航切换功能页（放大预览页由 Ctrl+` 单独控制）。"""
+        if index == self.stack.currentIndex():
+            return
+        self.stack.setCurrentIndex(index)
 
     def _build_work_page(self) -> QWidget:
         page = QWidget()
@@ -337,22 +378,23 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _toggle_preview_zoom(self) -> None:
-        self._set_preview_zoom(self.stack.currentIndex() != 1)
+        self._set_preview_zoom(self.stack.currentIndex() != self.page_zoom)
 
     def _exit_preview_zoom(self) -> None:
         self._set_preview_zoom(False)
 
     def _set_preview_zoom(self, on: bool) -> None:
-        if on == (self.stack.currentIndex() == 1):
+        if on == (self.stack.currentIndex() == self.page_zoom):
             return
         path = self.cmb_source.currentData() or ""
         if on:
-            self.stack.setCurrentIndex(1)
+            self.stack.setCurrentIndex(self.page_zoom)
             self.player.setVideoOutput(self.zoom_page.video)
             self.zoom_page.set_source_name(os.path.basename(path) if path else "")
             self.statusBar().showMessage("放大预览中：按 Ctrl+` 或 Esc 退出", 8000)
         else:
-            self.stack.setCurrentIndex(0)
+            # 退出放大后回到导航当前所在的功能页（通常是剪辑页）
+            self.stack.setCurrentIndex(self.navbar.current_index())
             self.player.setVideoOutput(self.video_view)
             self.statusBar().showMessage("", 0)
 
@@ -362,7 +404,7 @@ class MainWindow(QMainWindow):
         self.split_preview.apply_policy()
 
     def _is_preview_zoomed(self) -> bool:
-        return self.stack.currentIndex() == 1
+        return self.stack.currentIndex() == self.page_zoom
 
     def _on_output_dir_edited(self, _text: str) -> None:
         self._output_dir_touched = True
@@ -1380,4 +1422,20 @@ class MainWindow(QMainWindow):
                 return
             self._export_worker.cancel()
             self._export_worker.wait(5000)
+        # 压片页可能正在转码：先停任务再保存配置
+        try:
+            if self.compress_page.is_busy():
+                answer = QMessageBox.question(
+                    self, "压片进行中",
+                    "压缩任务正在进行，确定要停止并退出吗？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    event.ignore()
+                    return
+                self.compress_page.stop_all()
+            self.compress_page.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
         event.accept()

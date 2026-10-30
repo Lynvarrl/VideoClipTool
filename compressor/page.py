@@ -123,10 +123,7 @@ class CompressorPage(QWidget):
         b2.clicked.connect(self.pick_output)
         g.addWidget(b2, 1, 2)
         self.lbl_media = QLabel("尚未选择输入文件")
-        self.lbl_media.setStyleSheet(
-            "QLabel{background:#f3f6f9;border:1px solid #d4dbe3;"
-            "border-radius:4px;padding:6px;color:#555;}")
-        self.lbl_media.setFont(QFont("Consolas", 9))
+        self.lbl_media.setObjectName("mediaInfo")
         self.lbl_media.setTextInteractionFlags(Qt.TextSelectableByMouse)
         g.addWidget(self.lbl_media, 2, 0, 1, 3)
         g.setColumnStretch(1, 1)
@@ -200,7 +197,7 @@ class CompressorPage(QWidget):
         self.ed_naming.textChanged.connect(self._on_naming_changed)
         naming.addWidget(self.ed_naming, 1)
         tip = QLabel("（{name}=源文件名；双击输出列可单独改名）")
-        tip.setStyleSheet("color:#777;")
+        tip.setObjectName("faint")
         naming.addWidget(tip)
         v.addLayout(naming)
 
@@ -239,7 +236,7 @@ class CompressorPage(QWidget):
         form.addWidget(self.cmb_codec, row, 1); row += 1
 
         self.lbl_codec_note = QLabel("")
-        self.lbl_codec_note.setStyleSheet("color:#888;")
+        self.lbl_codec_note.setObjectName("muted")
         form.addWidget(self.lbl_codec_note, row, 1); row += 1
 
         self.cmb_rate = QComboBox()
@@ -275,7 +272,7 @@ class CompressorPage(QWidget):
         self.ed_vbitrate.setFixedWidth(140)
         hl2.addWidget(self.ed_vbitrate)
         hint = QLabel("如 4000k / 4M")
-        hint.setStyleSheet("color:#888;")
+        hint.setObjectName("muted")
         hl2.addWidget(hint)
         hl2.addStretch(1)
         form.addWidget(label("视频码率："), row, 0)
@@ -304,7 +301,7 @@ class CompressorPage(QWidget):
         self.ed_h.setFixedWidth(70)
         hl3.addWidget(self.ed_h)
         self.lbl_scale_hint = QLabel("留一项自动保持比例")
-        self.lbl_scale_hint.setStyleSheet("color:#888;")
+        self.lbl_scale_hint.setObjectName("muted")
         hl3.addWidget(self.lbl_scale_hint)
         form.addWidget(label("分辨率："), row, 0)
         form.addWidget(res_row, row, 1); row += 1
@@ -408,7 +405,7 @@ class CompressorPage(QWidget):
         g.setColumnStretch(1, 1)
         tip = QLabel("各字段随所选编码器自动显隐；需要更底层的控制请用"
                      "“原始参数”页。")
-        tip.setStyleSheet("color:#999;")
+        tip.setObjectName("faint")
         tip.setWordWrap(True)
         g.addWidget(tip, 6, 0, 1, 2)
         g.setRowStretch(7, 1)
@@ -452,8 +449,7 @@ class CompressorPage(QWidget):
         self.txt_cmd = QPlainTextEdit()
         self.txt_cmd.setReadOnly(True)
         self.txt_cmd.setFixedHeight(56)
-        self.txt_cmd.setFont(QFont("Consolas", 9))
-        self.txt_cmd.setStyleSheet("background:#f5f5f5; color:#1f1f1f;")
+        self.txt_cmd.setObjectName("cmdPreview")
         v.addWidget(self.txt_cmd)
         return box
 
@@ -496,7 +492,7 @@ class CompressorPage(QWidget):
         v = QVBoxLayout(box)
         self.txt_log = QPlainTextEdit()
         self.txt_log.setReadOnly(True)
-        self.txt_log.setFont(QFont("Consolas", 9))
+        self.txt_log.setObjectName("compressLog")
         self.txt_log.setMaximumBlockCount(2000)
         v.addWidget(self.txt_log)
         return box
@@ -863,9 +859,7 @@ class CompressorPage(QWidget):
             self.ed_output.setText(
                 str(CommandBuilder.default_output(cfg, path)))
         self.lbl_media.setText("正在检测媒体信息…")
-        self.lbl_media.setStyleSheet(
-            "QLabel{background:#f3f6f9;border:1px solid #d4dbe3;"
-            "border-radius:4px;padding:6px;color:#555;}")
+        self.lbl_media.setObjectName("mediaInfo")
         if self.probe_thread and self.probe_thread.isRunning():
             self.probe_thread.wait(500)
         self.probe_thread = ProbeThread(path)
@@ -876,17 +870,13 @@ class CompressorPage(QWidget):
     def _on_probe_done(self, info: MediaInfo):
         self.media = info
         self.lbl_media.setText(info.summary())
-        self.lbl_media.setStyleSheet(
-            "QLabel{background:#eef7ee;border:1px solid #bfe0bf;"
-            "border-radius:4px;padding:6px;color:#2a6b2a;}")
+        self.lbl_media.setObjectName("mediaInfoOk")
         self.metric_set("in_size", f"输入大小：{fmt_size(info.size)}")
 
     def _on_probe_failed(self, err: str):
         self.media = None
         self.lbl_media.setText(f"媒体信息检测失败：{err}")
-        self.lbl_media.setStyleSheet(
-            "QLabel{background:#fbeeee;border:1px solid #e3b4b4;"
-            "border-radius:4px;padding:6px;color:#a33;}")
+        self.lbl_media.setObjectName("mediaInfoError")
 
     def pick_input(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -1228,7 +1218,7 @@ class CompressorPage(QWidget):
         total = len(self.queue_items)
         self.lbl_state.setText(
             f"批量 {idx}/{total}：{Path(item.input).name}")
-        self.lbl_state.setStyleSheet("color:#1668c4;")
+        self.lbl_state.setObjectName("stateRun")
         try:
             argv = CommandBuilder.build(
                 self.batch_cfg, item.input, item.output)
@@ -1281,12 +1271,12 @@ class CompressorPage(QWidget):
         if reason == "completed":
             self.batch_progress.setValue(100)
             self.lbl_state.setText("批量完成")
-            self.lbl_state.setStyleSheet("color:#1a8a3c;")
+            self.lbl_state.setObjectName("stateOk")
         else:
             self.batch_progress.setValue(
                 int(settled / total * 100) if total else 0)
             self.lbl_state.setText("批量已停止")
-            self.lbl_state.setStyleSheet("color:#888;")
+            self.lbl_state.setObjectName("stateIdle")
         self._refresh_queue_table()
         self.lbl_batch_info.setText(
             f"成功 {nd}  失败 {nf}  耗时 {fmt_clock(cost)}")
@@ -1441,7 +1431,7 @@ class CompressorPage(QWidget):
         self._reset_metrics()
         self.progress.setValue(0)
         self.lbl_state.setText("编码中…")
-        self.lbl_state.setStyleSheet("color:#1668c4;")
+        self.lbl_state.setObjectName("stateRun")
         self.elapsed.start()
         self.worker.start(argv, out)
 
@@ -1531,7 +1521,7 @@ class CompressorPage(QWidget):
         ratio = (1 - out_size / in_size) * 100 if in_size else 0
         self.progress.setValue(100)
         self.lbl_state.setText("编码完成")
-        self.lbl_state.setStyleSheet("color:#1a8a3c;")
+        self.lbl_state.setObjectName("stateOk")
         self.metric_set("progress", "进度：100%")
         self.metric_set("out_size",
                         f"输出大小（最终）：{fmt_size(out_size)}")
@@ -1559,7 +1549,7 @@ class CompressorPage(QWidget):
             return
         self._set_running(False)
         self.lbl_state.setText("编码失败")
-        self.lbl_state.setStyleSheet("color:#c4281c;")
+        self.lbl_state.setObjectName("stateFail")
         self.log(f"编码失败：{err}")
         QMessageBox.critical(self, "编码失败", err)
 
@@ -1572,7 +1562,7 @@ class CompressorPage(QWidget):
             return
         self._set_running(False)
         self.lbl_state.setText("已取消")
-        self.lbl_state.setStyleSheet("color:#888;")
+        self.lbl_state.setObjectName("stateIdle")
         self.log("用户取消了编码任务。")
 
     def log(self, text: str):
@@ -1583,4 +1573,16 @@ class CompressorPage(QWidget):
         try:
             self._save_last_config()
         except Exception:
+            pass
+
+    def is_busy(self) -> bool:
+        """是否有正在进行的转码（单任务或批量队列）。"""
+        return bool(self.worker.is_running() or self.batch_active)
+
+    def stop_all(self):
+        """停止当前任务与批量队列（宿主退出前调用）。"""
+        try:
+            self.batch_stop = True
+            self.worker.cancel()
+        except Exception:  # noqa: BLE001
             pass
