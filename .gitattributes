@@ -1,6 +1,5 @@
-# 统一按 LF 入库与检出，避免 Windows CRLF 造成整文件 diff
-* text=auto eol=lf
+# 批处理必须保持 CRLF，否则 cmd 解析可能出错（分支/label 跳转）
+*.bat text eol=crlf
 
-*.md   text eol=lf
-*.py   text eol=lf
-*.txt  text eol=lf
+# Python 侧统一 LF
+*.py text eol=lf
