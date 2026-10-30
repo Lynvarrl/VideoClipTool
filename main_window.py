@@ -57,6 +57,7 @@ from ui_kit import (
     PreviewSurface,
     PreviewZoomPage,
     app_stylesheet,
+    font_status_text,
 )
 
 from ffmpeg_service import (
@@ -198,6 +199,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             "提示：Ctrl+` 放大预览　·　拖动画面下方分隔条可调整预览区大小", 10000
         )
+        # 字体信息写进日志（帮助对话框里也能看到），便于确认字重是否可调
+        self.log_view.appendPlainText(font_status_text())
 
     # ------------------------------------------------------------------
     # UI 构建
@@ -1354,6 +1357,7 @@ class MainWindow(QMainWindow):
             "• 按 Ctrl+`（或点画面右上角 ⤢、双击画面）放大预览，Esc 退出；\n"
             "• 左右面板之间的分隔条可拖动，调整源面板与片段列表的宽度比例。\n\n"
             "快捷键：Ctrl+O 添加视频　Ctrl+` 放大预览　Esc 退出放大\n\n"
+            + font_status_text() + "\n\n"
             "模式说明：\n"
             "• 快速模式：流复制（-c copy），速度快、不损失画质，"
             "但裁剪点受关键帧限制，不保证任意毫秒都精确，输出时长与设定值可能有偏差"

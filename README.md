@@ -79,6 +79,15 @@ python main.py
 
 > 预览画面按源视频的宽高比显示（不会被拉成横条）；窗口高度不足时预览控制区内部可滚动。
 
+### 字体与字重
+
+界面字体优先选用**带 `wght` 轴的可变字体**，装了就能支持 100–900 的**无级字重**调节；没装则自动回退到微软雅黑，并把字重吸附到 400/700 这两个真实字面（避免 Qt 对常规字形做"仿粗体"导致笔画粗细不一）。
+
+- 自动识别并优先命中的候选：思源黑体 VF / 思源黑体 SC·HW VF / Noto Sans VF / HarmonyOS Sans SC VF / MiSans VF / Segoe UI Variable / Inter / Roboto Flex（按此顺序取第一个已安装的）
+- **推荐安装（含中文、免费）**：Adobe 的 [Source Han Sans（思源黑体）](https://github.com/adobe-fonts/source-han-sans/releases) 可变版本 `SourceHanSansSC-VF.otf`；西文可选 Inter。Win11 自带的 Segoe UI Variable 只覆盖西文，中文仍需思源黑体
+- 字重可用环境变量调节（重启生效）：`VIDCLIP_UI_WEIGHT_BODY`（正文，默认 400）、`VIDCLIP_UI_WEIGHT_STRONG`（标题/徽标/按钮，默认 600）、`VIDCLIP_UI_WEIGHT_TITLE`（大标题，默认 700）
+- 帮助菜单「使用说明」与启动日志里会写明当前命中的字体及字重是否可调
+
 > 预览画面仅用于方便定位，**不影响导出结果**：极少数容器/编码（如部分 MKV、HEVC）受 Windows 系统解码器限制可能无法预览，此时界面会提示，仍可直接在时间控件中输入时间码后正常导出。
 
 > **预览没有声音时**：① 检查预览区的 🔊 按钮与音量滑块是否被静音/拉到最低；② 电脑接了 USB 声卡、采集卡、蓝牙耳机时，Windows 默认播放设备可能不是你正在聆听的设备，在「输出设备」下拉中选择实际使用的扬声器；③ 多音轨视频可在「音轨」下拉切换其他配音；④ 界面提示「此视频没有音轨」说明源文件本身无声；⑤ 也可检查 Windows 音量合成器中本程序的音量。以上只影响预览，不影响导出。

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from ffmpeg_service import FFMPEG_NAME
 from main_window import MainWindow
 from probe_service import FFPROBE_NAME
+from ui_kit import build_ui_font, font_status_text
 
 
 def missing_tools() -> list[str]:
@@ -25,6 +26,8 @@ def main() -> int:
     app.setApplicationName("视频裁剪拼接工具")
     app.setOrganizationName("VideoClipTool")
     app.setStyle("Fusion")
+    # 界面字体：优先可变字体，可用时字重支持 100-900 无级调节
+    app.setFont(build_ui_font(13))
 
     gone = missing_tools()
     if gone:

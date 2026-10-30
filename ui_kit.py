@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
+import os
 from string import Template
 
 from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,6 +23,158 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+# ---------------------------------------------------------------------------
+# 字体：优先使用带 wght 轴的可变字体，实现"无极字重"
+# ---------------------------------------------------------------------------
+
+# 带 wght 轴的可变字体候选（按优先级）。装了哪个用哪个；都没装则回退到
+# 静态多字重字体（字重会吸附到 400/700，避免仿粗体）。
+VARIABLE_SANS = (
+    "Source Han Sans VF",     # 思源黑体可变版（Adobe，含中文）
+    "Source Han Sans SC VF",
+    "Source Han Sans HW VF",
+    "Noto Sans VF",
+    "HarmonyOS Sans SC VF",
+    "MiSans VF",
+    "Segoe UI Variable",      # Win11 自带（西文，中文仍需上面的候选兜底）
+    "Inter",                  # 西文可变字体
+    "Roboto Flex",
+)
+VARIABLE_SERIF = (
+    "Source Han Serif VF",    # 思源宋体可变版
+    "Source Han Serif SC VF",
+)
+
+STATIC_SANS = ("Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "sans-serif")
+STATIC_SERIF = ("Georgia", "Times New Roman", "Source Han Serif SC",
+                "Songti SC", "SimSun", "serif")
+
+WEIGHT_AXIS = "wght"          # OpenType 字重轴
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+# 字重（可变字体下可以是 100-900 之间任意整数；静态字体下会吸附）
+WEIGHT_BODY = _env_int("VIDCLIP_UI_WEIGHT_BODY", 400)
+WEIGHT_STRONG = _env_int("VIDCLIP_UI_WEIGHT_STRONG", 600)   # 卡片标题/徽标/主按钮
+WEIGHT_TITLE = _env_int("VIDCLIP_UI_WEIGHT_TITLE", 700)     # 大标题
+
+
+def snap_weight(weight: int, variable: bool) -> int:
+    """把字重取值落到安全值上。
+
+    可变字体：直接使用（100-900 任意整数）；
+    静态字体：微软雅黑只有 400/700 两个字面、宋体连 700 都没有，
+    中间值会被 Qt 做成笔画粗细不一的仿粗体，因此吸附到 400 或 700。
+    """
+    weight = int(weight)
+    if variable:
+        return max(100, min(900, weight))
+    return 400 if weight < 550 else 700
+
+
+def _installed_families() -> set:
+    try:
+        return set(QFontDatabase.families())
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _quote(family: str) -> str:
+    return f"'{family}'" if " " in family else family
+
+
+def _pick_stack(variable_candidates, static_fallback) -> str:
+    """挑选字体栈：已安装的可变字体排在最前，后面接静态回退。"""
+    installed = _installed_families()
+    chosen = [f for f in variable_candidates if f in installed]
+    return ", ".join([_quote(f) for f in chosen] +
+                     [_quote(f) for f in static_fallback])
+
+
+def _font_responds_to_weight(family: str) -> bool:
+    """判断某字体是否真的响应 wght 轴：比较不同轴值下的文本宽度。"""
+    try:
+        if QApplication.instance() is None:
+            return False
+        probe = "字重 ABC 123"
+        widths = []
+        for value in (200.0, 900.0):
+            font = QFont(family, 13)
+            font.setVariableAxis(QFont.Tag(WEIGHT_AXIS), value)
+            widths.append(QFontMetricsF(font).horizontalAdvance(probe))
+        return abs(widths[0] - widths[1]) > 0.5
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_font_cache: dict = {}
+
+
+def resolve_font() -> tuple:
+    """返回 (sans 字体栈, serif 字体栈, 是否支持无极字重)。结果缓存。"""
+    if "sans" in _font_cache:
+        return (_font_cache["sans"], _font_cache["serif"],
+                _font_cache["variable"])
+
+    installed = _installed_families()
+    sans_var = next((f for f in VARIABLE_SANS if f in installed), "")
+    serif_var = next((f for f in VARIABLE_SERIF if f in installed), "")
+
+    # 西文可变字体（Segoe UI Variable / Inter）不含汉字，只有中文可变字体
+    # 或"中文也走可变字体"时才算真正可用；这里以实际测量为准
+    variable = bool(sans_var) and _font_responds_to_weight(sans_var)
+
+    sans = _pick_stack(VARIABLE_SANS, STATIC_SANS)
+    serif = _pick_stack(VARIABLE_SERIF, STATIC_SERIF)
+    _font_cache.update(sans=sans, serif=serif, variable=variable,
+                       sans_family=sans_var or STATIC_SANS[0])
+    return sans, serif, variable
+
+
+def font_status_text() -> str:
+    """当前界面字体与字重能力，用于日志/帮助信息。"""
+    sans, _serif, variable = resolve_font()
+    family = _font_cache.get("sans_family", STATIC_SANS[0])
+    if variable:
+        return (f"界面字体：{family}（可变字体，字重支持 100-900 无级调节；"
+                f"当前正文 {WEIGHT_BODY} / 强调 {WEIGHT_STRONG} / 标题 {WEIGHT_TITLE}）")
+    return (f"界面字体：{family}（未检测到可变字体，字重已吸附到 "
+            f"{snap_weight(WEIGHT_BODY, False)}/{snap_weight(WEIGHT_STRONG, False)}，"
+            "避免出现仿粗体；安装思源黑体 VF 等可变字体后可无级调节）")
+
+
+def variable_weight_available() -> bool:
+    return resolve_font()[2]
+
+
+def build_ui_font(size: int = 13, weight: int | None = None) -> QFont:
+    """构造带 wght 轴设置的界面字体（供非 QSS 场景使用）。"""
+    sans, _serif, variable = resolve_font()
+    family = _font_cache.get("sans_family", STATIC_SANS[0])
+    font = QFont(family, size)
+    if weight is None:
+        weight = WEIGHT_BODY
+    font.setWeight(QFont.Weight(int(snap_weight(weight, variable))))
+    if variable:
+        try:
+            font.setVariableAxis(QFont.Tag(WEIGHT_AXIS),
+                                 float(snap_weight(weight, variable)))
+        except Exception:  # noqa: BLE001
+            pass
+    # 可变字体不含的字形（如中文）交给栈里的回退字体
+    font.setFamilies([f.strip("'") for f in sans.split(",")])
+    return font
+
 
 # ---------------------------------------------------------------------------
 # 调色板（Claude / Anthropic 风格的暖色调）
@@ -66,8 +221,8 @@ _QSS = Template(
     """
     QWidget {
         background: $bg; color: $text;
-        font-family: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
-        font-size: 13px;
+        font-family: $font_sans;
+        font-size: 13px; font-weight: $w_body;
     }
     QMainWindow { background: $bg; }
     /* 标签一律透明：否则全局 QWidget 的纸色背景会在白色卡片上留下补丁 */
@@ -89,10 +244,10 @@ _QSS = Template(
 
     /* ---- 标题区 ---- */
     QLabel#appTitle {
-        font-family: Georgia, 'Times New Roman', 'Source Han Serif SC',
-                     'Songti SC', 'SimSun', serif;
-        /* 宋体没有粗体面，加粗会变成笔画粗细不一的仿粗体，保持常规字重 */
-        font-size: 25px; color: $title; background: transparent;
+        font-family: $font_serif;
+        /* 宋体没有粗体面，加粗会变成笔画粗细不一的仿粗体；
+           可变字体下使用 wght 轴，静态字体下由 snap_weight 吸附到安全值 */
+        font-size: 25px; font-weight: $w_title; color: $title; background: transparent;
     }
     QLabel#appSubtitle {
         color: $text_muted; background: transparent; font-size: 12.5px;
@@ -100,7 +255,7 @@ _QSS = Template(
     QFrame#headerRule { background: $border; border: none; max-height: 1px; }
     QLabel#badge {
         background: $accent_soft2; color: $accent_deep; border-radius: 11px;
-        padding: 5px 13px; font-weight: bold; font-size: 12.5px;
+        padding: 5px 13px; font-weight: $w_strong; font-size: 12.5px;
     }
     QLabel#muted { color: $text_muted; background: transparent; }
     QLabel#faint { color: $text_faint; background: transparent; font-style: italic; }
@@ -115,7 +270,7 @@ _QSS = Template(
     QGroupBox {
         background: $surface; border: 1px solid $border; border-radius: 14px;
         margin-top: 6px; padding: 35px 12px 11px 12px;
-        font-weight: bold; color: $title;
+        font-weight: $w_strong; color: $title;
     }
     QGroupBox::title {
         subcontrol-origin: padding; subcontrol-position: top left;
@@ -134,7 +289,8 @@ _QSS = Template(
         color: $text_faint; background: $surface_alt; border-color: $border;
     }
     QPushButton#primary {
-        background: $accent; color: #FFFFFF; border: 1px solid $accent; font-weight: bold;
+        background: $accent; color: #FFFFFF; border: 1px solid $accent;
+        font-weight: $w_strong;
     }
     QPushButton#primary:hover { background: $accent_hover; border-color: $accent_hover; }
     QPushButton#primary:pressed { background: $accent_press; border-color: $accent_press; }
@@ -169,7 +325,7 @@ _QSS = Template(
     }
     QHeaderView::section {
         background: $header_bg; color: $text_muted; border: none;
-        border-bottom: 1px solid $border; padding: 9px 8px; font-weight: bold;
+        border-bottom: 1px solid $border; padding: 9px 8px; font-weight: $w_strong;
     }
     QTableWidget::item { padding: 6px 8px; }
     QTableWidget::item:selected { background: $accent_soft; color: $accent_deep; }
@@ -211,7 +367,7 @@ _QSS = Template(
 
     /* ---- 可折叠分区 ---- */
     QLabel#sectionTitle {
-        color: $text_muted; background: transparent; font-weight: bold;
+        color: $text_muted; background: transparent; font-weight: $w_strong;
     }
     QToolButton#collapseBtn {
         background: transparent; border: none; padding: 0; color: $text_muted;
@@ -253,8 +409,17 @@ _QSS = Template(
 
 
 def app_stylesheet() -> str:
-    """按调色板渲染出完整应用样式表。"""
-    return _QSS.substitute(PALETTE)
+    """按调色板 + 字体栈 + 字重渲染出完整应用样式表。"""
+    sans, serif, variable = resolve_font()
+    values = dict(PALETTE)
+    values.update(
+        font_sans=sans,
+        font_serif=serif,
+        w_body=snap_weight(WEIGHT_BODY, variable),
+        w_strong=snap_weight(WEIGHT_STRONG, variable),
+        w_title=snap_weight(WEIGHT_TITLE, variable),
+    )
+    return _QSS.substitute(values)
 
 
 # ---------------------------------------------------------------------------
