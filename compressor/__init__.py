@@ -23,6 +23,7 @@ from .builder import CommandBuilder, scale_filter
 from .config import EncodeConfig
 from .dialects import FAMILIES
 from .media import AudioStream, MediaInfo, probe_media
+from .naming import DEFAULT_NAMING_TEMPLATE, naming_tokens, render_output_stem
 from .presets import BUILTIN_PRESETS, load_presets, save_presets
 from .queue import QueueItem
 from .registry import CodecRegistry
@@ -35,6 +36,7 @@ __all__ = [
     "BUILTIN_PRESETS",
     "CodecRegistry",
     "CommandBuilder",
+    "DEFAULT_NAMING_TEMPLATE",
     "EncodeConfig",
     "FAMILIES",
     "MediaInfo",
@@ -46,8 +48,10 @@ __all__ = [
     "fmt_size",
     "load_presets",
     "missing_tools",
+    "naming_tokens",
     "parse_speed",
     "probe_media",
+    "render_output_stem",
     "save_presets",
     "scale_filter",
 ]

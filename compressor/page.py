@@ -35,6 +35,7 @@ from .dialects import (ALL_DIALECTS, CONTAINERS, FAMILIES, FAMILY_COPY,
                        FAMILY_H264, FPS_VALUES, LEVEL_VALUES,
                        RESOLUTION_MODES, VIDEO_EXTS, Dialect)
 from .media import MediaInfo
+from .naming import DEFAULT_NAMING_TEMPLATE, render_output_stem
 from .paths import last_config_path, preset_path
 from .presets import load_presets, save_presets
 from .queue import QueueItem
@@ -190,13 +191,23 @@ class CompressorPage(QWidget):
 
         naming = QHBoxLayout()
         naming.addWidget(QLabel("输出命名模板："))
-        self.ed_naming = QLineEdit("{name}_out")
+        self.ed_naming = QLineEdit(DEFAULT_NAMING_TEMPLATE)
         self.ed_naming.setToolTip(
-            "{name} 代表源文件名（不含扩展名），输出会自动加容器扩展名；\n"
-            "例如 {name}_h264、{name}_压片；也可在表格里双击输出列单独改名。")
+            "{name} 代表源文件名（不含扩展名），输出会自动加容器扩展名。\n"
+            "可用占位符：\n"
+            "  {spec}    自动规格标签，如 libx264_crf23 或 hevc_nvenc_cq28_1080p\n"
+            "  {codec}   视频编码器名（libx264 / hevc_nvenc / copy …）\n"
+            "  {rc}      码控：crf23 / cq28 / qp23 / 4000k\n"
+            "  {quality} 质量数值（仅质量模式）   {bitrate} 视频码率（仅码率模式）\n"
+            "  {preset} {tune} {profile} {level} {pix_fmt}\n"
+            "  {res}     分辨率为非保持原始时（720p / 1280x720）\n"
+            "  {fps}     帧率为非保持原始时（30fps）\n"
+            "  {audio}   音频非默认时（noaudio / acopy / aac160k / opus128k）\n"
+            "例如 {name}_{spec}、{name}_{codec}_{rc}_{preset}；"
+            "也可在表格里双击输出列单独改名。")
         self.ed_naming.textChanged.connect(self._on_naming_changed)
         naming.addWidget(self.ed_naming, 1)
-        tip = QLabel("（{name}=源文件名；双击输出列可单独改名）")
+        tip = QLabel("（{name}=源文件名；{spec}=规格标签；双击输出列可单独改名）")
         tip.setObjectName("faint")
         naming.addWidget(tip)
         v.addLayout(naming)
@@ -502,6 +513,12 @@ class CompressorPage(QWidget):
         def slot(*_):
             if not self._building:
                 self._sync_controls()
+                # 输出框自身的变动不再回写（避免干扰手动输入/递归）
+                if self.sender() is not self.ed_output:
+                    self._auto_output_ext()
+                # 规格标签随参数变化，队列里未手动改名的输出名也实时刷新
+                if self.queue_items and not self.batch_active:
+                    self._recalc_queue_outputs()
                 self.refresh_command()
 
         for sig_owner in (self.cmb_family, self.cmb_codec, self.cmb_rate,
@@ -833,14 +850,21 @@ class CompressorPage(QWidget):
         self.refresh_command()
 
     def _auto_output_ext(self):
+        """未手动指定输出路径时，按当前规格自动刷新默认输出名（含扩展名）。"""
         if self.output_manually_set:
+            return
+        inp = self.ed_input.text().strip()
+        if inp and Path(inp).is_file():
+            new = str(CommandBuilder.default_output(
+                self.collect_config(), inp))
+            if new != self.ed_output.text():
+                self.ed_output.setText(new)
             return
         out = self.ed_output.text().strip()
         if not out:
             return
         cfg = self.collect_config()
         if cfg.container == "auto":
-            inp = self.ed_input.text().strip()
             if cfg.video_codec == "copy" and inp:
                 ext = Path(inp).suffix or ".mp4"
             else:
@@ -916,12 +940,9 @@ class CompressorPage(QWidget):
             outdir = Path(self.ed_batch_dir.text().strip())
         else:
             outdir = src.parent
-        # 命名模板：{name} 替换为源主名，默认加 _out 后缀以与输入区分
-        tmpl = self.ed_naming.text().strip() or "{name}_out"
-        stem = tmpl.replace("{name}", src.stem)
-        stem = Path(stem.replace("/", "_").replace("\\", "_")).stem
-        if not stem:
-            stem = src.stem
+        # 命名模板：{name}/{spec}/{codec}... 见 naming.py；默认带规格标签
+        tmpl = self.ed_naming.text().strip() or DEFAULT_NAMING_TEMPLATE
+        stem = render_output_stem(tmpl, cfg, src.name)
         base = outdir / stem
         candidate = outdir / (stem + ext)
         n = 1

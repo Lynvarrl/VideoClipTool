@@ -8,6 +8,7 @@ import pytest
 
 from compressor import EncodeConfig, scale_filter
 from compressor.builder import CommandBuilder
+from compressor.naming import naming_tokens, render_output_stem
 from compressor.util import fmt_clock, fmt_size, parse_speed
 
 
@@ -105,17 +106,92 @@ class TestScaleFilter:
 
 
 class TestDefaultOutput:
-    def test_appends_out_and_ext(self):
+    def test_appends_codec_and_rate(self):
         p = CommandBuilder.default_output(cfg(), "D:/x/视频.mp4")
-        assert p.name == "视频_out.mp4"
+        assert p.name == "视频_libx264_crf23.mp4"
 
     def test_container_overrides_ext(self):
         p = CommandBuilder.default_output(cfg(container=".mkv"), "D:/x/a.mp4")
-        assert p.name == "a_out.mkv"
+        assert p.name == "a_libx264_crf23.mkv"
 
     def test_copy_keeps_source_ext(self):
         p = CommandBuilder.default_output(cfg(video_codec="copy"), "D:/x/a.mkv")
-        assert p.name == "a_out.mkv"
+        assert p.name == "a_copy.mkv"
+
+    def test_spec_includes_non_default_res_fps_audio(self):
+        p = CommandBuilder.default_output(
+            cfg(video_codec="hevc_nvenc", family="H.265 / HEVC", quality=28,
+                resolution_mode="1080p", fps_mode="30",
+                audio_codec="libopus", audio_bitrate="128k"),
+            "D:/x/旅行.mp4")
+        assert p.name == "旅行_hevc_nvenc_cq28_1080p_30fps_opus128k.mp4"
+
+    def test_bitrate_mode(self):
+        p = CommandBuilder.default_output(
+            cfg(rate_mode="bitrate", video_bitrate="4000k"), "D:/x/a.mp4")
+        assert p.name == "a_libx264_4000k.mp4"
+
+    def test_copy_with_no_audio(self):
+        p = CommandBuilder.default_output(
+            cfg(video_codec="copy", audio_codec="none"), "D:/x/a.mkv")
+        assert p.name == "a_copy_noaudio.mkv"
+
+
+class TestNaming:
+    def test_template_placeholders(self):
+        c = cfg(video_codec="libx265", family="H.265 / HEVC", quality=28,
+                preset="slow", resolution_mode="custom",
+                scale_w="1281", scale_h="721", audio_codec="aac",
+                audio_bitrate="160k", audio_tracks="first")
+        assert render_output_stem(
+            "{name}_{codec}_{rc}_{preset}_{res}_{audio}", c, "D:/x/片.mp4"
+        ) == "片_libx265_crf28_slow_1280x720_aac160k-1tr"
+
+    def test_empty_placeholders_collapse(self):
+        assert render_output_stem("{name}_{preset}_{spec}", cfg(), "a.mp4") \
+            == "a_libx264_crf23"
+
+    def test_default_template(self):
+        assert render_output_stem("", cfg(), "a.mp4") == "a_libx264_crf23"
+
+    def test_unknown_placeholder_removed(self):
+        assert render_output_stem("{name}_{foo}_x", cfg(), "a.mp4") == "a_x"
+
+    def test_audio_variants(self):
+        for kw, expect in (
+            ({"audio_codec": "none"}, "a_libx264_crf23_noaudio.mp4"),
+            ({"audio_codec": "copy"}, "a_libx264_crf23_acopy.mp4"),
+            ({"audio_codec": "aac", "audio_bitrate": "160k"},
+             "a_libx264_crf23_aac160k.mp4"),
+            ({"audio_codec": "aac", "audio_bitrate": "128k",
+              "audio_tracks": "first"}, "a_libx264_crf23_aac128k-1tr.mp4"),
+            # 默认音频（aac 128k 全部音轨）省略
+            ({"audio_codec": "aac", "audio_bitrate": "128k"},
+             "a_libx264_crf23.mp4"),
+        ):
+            p = CommandBuilder.default_output(cfg(**kw), "D:/x/a.mp4")
+            assert p.name == expect, kw
+
+    def test_mpeg4_without_quality_uses_bitrate(self):
+        p = CommandBuilder.default_output(
+            cfg(video_codec="mpeg4", family="MPEG-4 (XviD/DivX 兼容)",
+                rate_mode="quality", video_bitrate="1800k"), "D:/x/a.mp4")
+        assert p.name == "a_mpeg4_1800k.mp4"
+
+    def test_illegal_chars_sanitized(self):
+        assert render_output_stem("{name}_{preset}", cfg(preset="a/b:c"),
+                                  "x.mp4") == "x_a_b_c"
+
+    def test_blank_template_falls_back(self):
+        assert render_output_stem("   ", cfg(), "x.mp4") == "x_libx264_crf23"
+
+    def test_custom_resolution_one_side(self):
+        c = cfg(resolution_mode="custom", scale_w="1280")
+        assert naming_tokens(c)["res"] == "1280xauto"
+
+    def test_fps_custom(self):
+        c = cfg(fps_mode="custom", fps_custom="25")
+        assert naming_tokens(c)["fps"] == "25fps"
 
 
 class TestFormatting:
