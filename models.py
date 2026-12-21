@@ -86,6 +86,22 @@ def ms_to_seconds(ms: int) -> float:
     return ms / 1000.0
 
 
+_NATURAL_SPLIT_RE = re.compile(r"(\d+)")
+
+
+def natural_sort_key(text: str):
+    """文件名自然排序键：数字段按数值比较（1、2、…、10 而不是 1、10、2）。
+
+    大小写不敏感的文本段与数值段交替比较；返回可比较的元组。
+    """
+    parts = _NATURAL_SPLIT_RE.split(str(text).casefold())
+    return tuple(
+        (0, int(p)) if p.isdigit() else (1, p)
+        for p in parts
+        if p != ""
+    )
+
+
 # ---------------------------------------------------------------------------
 # 媒体信息（ffprobe 探测结果）
 # ---------------------------------------------------------------------------
