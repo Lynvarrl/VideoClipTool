@@ -17,9 +17,10 @@ import json
 import os
 import shlex
 import subprocess
+import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QElapsedTimer, Qt
+from PySide6.QtCore import QElapsedTimer, QTimer, Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QFileDialog, QGridLayout, QGroupBox,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .builder import CommandBuilder
+from . import runlog
 from .config import EncodeConfig
 from .dialects import (ALL_DIALECTS, CONTAINERS, FAMILIES, FAMILY_COPY,
                        FAMILY_H264, FPS_VALUES, LEVEL_VALUES,
@@ -71,6 +73,12 @@ class CompressorPage(QWidget):
         self.batch_timer = QElapsedTimer()
         self._refreshing_table = False
         self._building = True
+        # 运行态与看门狗：长视频收尾信号万一丢失时兜底结束界面
+        self._running = False
+        self._watch_task = False
+        self._watchdog = QTimer(self)
+        self._watchdog.setInterval(1000)
+        self._watchdog.timeout.connect(self._on_watchdog)
 
         self._build_ui()
         self._wire_change_signals()
@@ -667,7 +675,87 @@ class CompressorPage(QWidget):
         self._building = False
         self._sync_controls()
 
+    # -------------------------------------------------- 收尾看门狗 / 异常日志
+    def _report_ui_error(self, where: str, exc: Exception):
+        """记录界面槽内的异常：写文件日志 + 日志面板，绝不向外抛。"""
+        try:
+            runlog.log("ui-error",
+                       f"{where}: {exc}\n{traceback.format_exc()}")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if hasattr(self, "txt_log"):
+                self.txt_log.appendPlainText(
+                    f"[界面异常] {where}：{exc}（已忽略，收尾继续）")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _arm_watchdog(self):
+        """真正启动一个 ffmpeg 进程前调用：从此刻开始盯住收尾。"""
+        self._watch_task = True
+        self._watchdog.start()
+
+    def _disarm_watchdog(self):
+        """收到任一收尾信号（或主动收尾）后停止看门狗。"""
+        self._watch_task = False
+        self._watchdog.stop()
+
+    def _on_watchdog(self):
+        """兜底：处于运行中但 worker 进程已退出/已收尾且未收到信号时主动收尾。"""
+        if not self._watch_task or not self._running:
+            return
+        w = self.worker
+        try:
+            if not w.is_finished():
+                if w.is_running():
+                    return  # 正常编码中
+                runlog.log(
+                    "watchdog",
+                    f"进程已 NotRunning 但未收尾：state="
+                    f"{w.process.state() if w.process else None} "
+                    f"exitCode={w.process.exitCode() if w.process else None}")
+                ok = w.check_finished()
+                if not ok:
+                    runlog.log("watchdog", "无法获取进程收尾信息，按失败兜底")
+                    self._disarm_watchdog()
+                    self.on_failed("编码进程已结束，但未收到收尾信号"
+                                   "（已由看门狗兜底）")
+                # check_finished 会同步发出收尾信号，由常规槽完成收尾
+                return
+            # worker 已收尾但页面仍处于运行态（信号未送达/槽被中断）
+            outcome = w.last_outcome() or ("failed", "未记录的结束状态")
+            runlog.log("watchdog",
+                       f"worker 已收尾但界面仍在运行态：outcome={outcome!r}")
+            self._disarm_watchdog()
+            self._apply_worker_outcome(outcome[0], outcome[1])
+        except Exception as e:  # noqa: BLE001
+            runlog.log("watchdog-error", traceback.format_exc())
+            self._disarm_watchdog()
+            try:
+                self.on_failed(f"看门狗收尾异常：{e}")
+            except Exception:  # noqa: BLE001
+                self._report_ui_error("_on_watchdog", e)
+
+    def _apply_worker_outcome(self, kind: str, data):
+        """按 worker 已记录的结果补走对应收尾槽（仅看门狗使用）。"""
+        try:
+            if kind == "ok":
+                self.on_finished_ok(int(data or 0))
+            elif kind == "cancelled":
+                self.on_cancelled()
+            else:
+                self.on_failed(str(data or "未知错误"))
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("_apply_worker_outcome", e)
+
     def _sync_controls(self):
+        """界面控件联动；_sync_controls 内部异常不得影响收尾流程。"""
+        try:
+            self._sync_controls_impl()
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("_sync_controls", e)
+
+    def _sync_controls_impl(self):
         if self._building:
             return
         d = self.current_dialect()
@@ -1254,7 +1342,14 @@ class CompressorPage(QWidget):
         self.log("─" * 70)
         self.log(subprocess.list2cmdline(argv))
         self._refresh_queue_table()
-        self.worker.start(argv, item.output)
+        runlog.log("encode",
+                   f"批量开始单项：in={item.input} out={item.output}")
+        self._arm_watchdog()
+        try:
+            self.worker.start(argv, item.output)
+        except Exception as e:  # noqa: BLE001
+            runlog.log("start-error", traceback.format_exc())
+            self.on_failed(f"启动编码失败：{e}")
 
     def _batch_item_probefail(self, item: QueueItem, err: str):
         if self.current_item is not item:
@@ -1272,37 +1367,47 @@ class CompressorPage(QWidget):
     def _batch_finish(self, reason: str):
         self.batch_active = False
         self.current_item = None
+        self._disarm_watchdog()
         cost = self.batch_timer.elapsed() / 1000.0
         for it in self.queue_items:
             if it.status in ("pending", "probing"):
                 it.status = "skipped"
-        self._set_running(False)
-        self.btn_batch.setText("批量开始")
-        self.btn_batch.setEnabled(True)
-        self.chk_same_dir.setEnabled(True)
-        on = self.chk_same_dir.isChecked()
-        self.ed_batch_dir.setEnabled(on)
-        self.btn_q_dir.setEnabled(on)
-
         nd, nf = self.batch_n_done, self.batch_n_failed
         tin, tout = self.batch_total_in, self.batch_total_out
         ratio = (1 - tout / tin) * 100 if tin else 0
         total = len(self.queue_items)
         settled = nd + nf
-        if reason == "completed":
-            self.batch_progress.setValue(100)
-            self.lbl_state.setText("批量完成")
-            self.lbl_state.setObjectName("stateOk")
-        else:
-            self.batch_progress.setValue(
-                int(settled / total * 100) if total else 0)
-            self.lbl_state.setText("批量已停止")
-            self.lbl_state.setObjectName("stateIdle")
-        self._refresh_queue_table()
-        self.lbl_batch_info.setText(
-            f"成功 {nd}  失败 {nf}  耗时 {fmt_clock(cost)}")
-        self.log("═" * 70)
-        self.log(f"批量结束：成功 {nd}，失败 {nf}，总耗时 {fmt_clock(cost)}")
+        try:
+            try:
+                self._set_running(False)
+            finally:
+                # 这些控件必须覆盖 _set_running 的统一启用状态
+                self.btn_batch.setText("批量开始")
+                self.btn_batch.setEnabled(True)
+                self.chk_same_dir.setEnabled(True)
+                on = self.chk_same_dir.isChecked()
+                self.ed_batch_dir.setEnabled(on)
+                self.btn_q_dir.setEnabled(on)
+            if reason == "completed":
+                self.batch_progress.setValue(100)
+                self.lbl_state.setText("批量完成")
+                self.lbl_state.setObjectName("stateOk")
+            else:
+                self.batch_progress.setValue(
+                    int(settled / total * 100) if total else 0)
+                self.lbl_state.setText("批量已停止")
+                self.lbl_state.setObjectName("stateIdle")
+            self._refresh_queue_table()
+            self.lbl_batch_info.setText(
+                f"成功 {nd}  失败 {nf}  耗时 {fmt_clock(cost)}")
+            self.log("═" * 70)
+            self.log(f"批量结束：成功 {nd}，失败 {nf}，"
+                     f"总耗时 {fmt_clock(cost)}")
+            runlog.log("batch",
+                       f"结束：{reason} 成功={nd} 失败={nf} "
+                       f"耗时={cost:.2f}s")
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("_batch_finish", e)
         title = "批量完成" if reason == "completed" else "批量已停止"
         QMessageBox.information(
             self, title,
@@ -1454,21 +1559,37 @@ class CompressorPage(QWidget):
         self.lbl_state.setText("编码中…")
         self.lbl_state.setObjectName("stateRun")
         self.elapsed.start()
-        self.worker.start(argv, out)
+        runlog.log("encode", f"单文件开始：in={inp} out={out}")
+        self._arm_watchdog()
+        try:
+            self.worker.start(argv, out)
+        except Exception as e:  # noqa: BLE001
+            runlog.log("start-error", traceback.format_exc())
+            self.on_failed(f"启动编码失败：{e}")
 
     def _set_running(self, running: bool):
-        self.btn_run.setText("取消" if running else "开始压片")
-        skip = {self.txt_log, self.txt_cmd, self.btn_run}
-        for w in self.findChildren(QComboBox) + \
-                self.findChildren(QLineEdit) + \
-                self.findChildren(QSpinBox) + self.findChildren(QSlider) + \
-                self.findChildren(QPlainTextEdit) + self.findChildren(QPushButton):
-            if w not in skip:
-                w.setEnabled(not running)
-        self.btn_run.setEnabled(True)
-        if not running:
-            # 恢复各控件随编码器动态显隐/启用的正确状态
-            self._sync_controls()
+        self._running = running
+        try:
+            if running:
+                self._watchdog.start()
+            else:
+                self._watchdog.stop()
+            self.btn_run.setText("取消" if running else "开始压片")
+            skip = {self.txt_log, self.txt_cmd, self.btn_run}
+            for w in self.findChildren(QComboBox) + \
+                    self.findChildren(QLineEdit) + \
+                    self.findChildren(QSpinBox) + \
+                    self.findChildren(QSlider) + \
+                    self.findChildren(QPlainTextEdit) + \
+                    self.findChildren(QPushButton):
+                if w not in skip:
+                    w.setEnabled(not running)
+            self.btn_run.setEnabled(True)
+            if not running:
+                # 恢复各控件随编码器动态显隐/启用的正确状态
+                self._sync_controls()
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("_set_running", e)
 
     def metric_set(self, key, text):
         self.metric_widgets[key][1].setText(text)
@@ -1484,74 +1605,113 @@ class CompressorPage(QWidget):
 
     # -------------------------------------------------- 进度回调
     def on_progress(self, info: dict):
-        media = self.media
-        dur = media.duration if media else 0
-        overall = 0.0
-        if dur > 0:
-            frac = min(1.0, info["out_time"] / dur)
-            self.progress.setValue(int(frac * 100))
-            self.metric_set("progress", f"进度：{frac * 100:.0f}%")
-            self.metric_set("elapsed_t",
-                            f"已处理：{fmt_clock(info['out_time'])}")
-            if self.batch_active:
-                total = len(self.queue_items)
-                overall = (self.batch_n_done + frac) / total if total else 0
-                self.batch_progress.setValue(int(overall * 100))
-            elif info["speed_x"] > 0.01:
-                eta = (dur - info["out_time"]) / info["speed_x"]
-                self.metric_set("remain", f"预计剩余：{fmt_clock(eta)}")
-        self.metric_set("speed",
-                        f"速度：{info['speed'] if info['speed'] else '—'}")
         try:
-            self.metric_set("fps", f"FPS：{float(info['fps']):.1f}")
-        except ValueError:
-            pass
-        if info["total_size"] > 0:
-            self.metric_set("outsize",
-                            f"输出大小：{fmt_size(info['total_size'])}")
-        if media:
-            self.metric_set("in_size", f"输入大小：{fmt_size(media.size)}")
-        if self.batch_active:
-            el = self.batch_timer.elapsed() / 1000.0
-            self.metric_set("cost", f"批量耗时：{fmt_clock(el)}")
-            if overall > 0.01:
-                eta_all = el / overall * (1 - overall)
-                self.metric_set("remain",
-                                f"预计剩余：{fmt_clock(eta_all)}")
-        else:
+            media = self.media
+            dur = media.duration if media else 0
+            overall = 0.0
+            if dur > 0:
+                frac = min(1.0, info["out_time"] / dur)
+                self.progress.setValue(int(frac * 100))
+                self.metric_set("progress", f"进度：{frac * 100:.0f}%")
+                self.metric_set("elapsed_t",
+                                f"已处理：{fmt_clock(info['out_time'])}")
+                if self.batch_active:
+                    total = len(self.queue_items)
+                    overall = ((self.batch_n_done + frac) / total
+                               if total else 0)
+                    self.batch_progress.setValue(int(overall * 100))
+                elif info["speed_x"] > 0.01:
+                    eta = (dur - info["out_time"]) / info["speed_x"]
+                    self.metric_set("remain", f"预计剩余：{fmt_clock(eta)}")
             self.metric_set(
-                "cost",
-                f"耗时：{fmt_clock(self.elapsed.elapsed() / 1000.0)}")
+                "speed", f"速度：{info['speed'] if info['speed'] else '—'}")
+            try:
+                self.metric_set("fps", f"FPS：{float(info['fps']):.1f}")
+            except ValueError:
+                pass
+            if info["total_size"] > 0:
+                self.metric_set("outsize",
+                                f"输出大小：{fmt_size(info['total_size'])}")
+            if media:
+                self.metric_set("in_size", f"输入大小：{fmt_size(media.size)}")
+            if self.batch_active:
+                el = self.batch_timer.elapsed() / 1000.0
+                self.metric_set("cost", f"批量耗时：{fmt_clock(el)}")
+                if overall > 0.01:
+                    eta_all = el / overall * (1 - overall)
+                    self.metric_set("remain",
+                                    f"预计剩余：{fmt_clock(eta_all)}")
+            else:
+                self.metric_set(
+                    "cost",
+                    f"耗时：{fmt_clock(self.elapsed.elapsed() / 1000.0)}")
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("on_progress", e)
+        # ffmpeg 已输出 progress=end：显示层兜底把进度推到满格
+        # （不弹窗、不判成功，成功与否仍由收尾信号判定）
+        if info.get("ended"):
+            try:
+                self.progress.setValue(100)
+                self.metric_set("progress", "进度：100%")
+                runlog.log("ui", "收到 ended=True，进度条显示层兜底置 100")
+            except Exception as e:  # noqa: BLE001
+                self._report_ui_error("on_progress(ended)", e)
 
     def on_finished_ok(self, out_size: int):
+        self._disarm_watchdog()
         if self.batch_active:
-            it = self.current_item
-            if it is not None:
-                it.status = "done"
-                it.out_size = out_size
-                self.batch_n_done += 1
-                self.batch_total_in += it.in_size
-                self.batch_total_out += out_size
-                self.log(f"  完成 {Path(it.input).name}："
-                         f"{fmt_size(it.in_size)} → {fmt_size(out_size)}")
-            self._batch_after_item()
+            try:
+                it = self.current_item
+                if it is not None:
+                    it.status = "done"
+                    it.out_size = out_size
+                    self.batch_n_done += 1
+                    self.batch_total_in += it.in_size
+                    self.batch_total_out += out_size
+                    self.log(f"  完成 {Path(it.input).name}："
+                             f"{fmt_size(it.in_size)} → {fmt_size(out_size)}")
+                # 批量模式当前项结束同样把单文件进度条推到 100
+                self.progress.setValue(100)
+                self.metric_set("progress", "进度：100%")
+                runlog.log(
+                    "ui", f"收到 finished_ok(size={out_size})，"
+                          f"批量当前项 '{self.current_item.input if self.current_item else ''}'")
+                self._batch_after_item()
+            except Exception as e:  # noqa: BLE001
+                self._report_ui_error("on_finished_ok(batch)", e)
+                try:
+                    self._batch_finish("stopped")
+                except Exception as e2:  # noqa: BLE001
+                    self._report_ui_error("_batch_finish", e2)
             return
-        self._set_running(False)
+
         cost = self.elapsed.elapsed() / 1000.0
         in_size = self.media.size if self.media else 0
         ratio = (1 - out_size / in_size) * 100 if in_size else 0
-        self.progress.setValue(100)
-        self.lbl_state.setText("编码完成")
-        self.lbl_state.setObjectName("stateOk")
-        self.metric_set("progress", "进度：100%")
-        self.metric_set("out_size",
-                        f"输出大小（最终）：{fmt_size(out_size)}")
-        self.metric_set("in_size", f"输入大小：{fmt_size(in_size)}")
-        self.metric_set("ratio", f"压缩率：{ratio:.1f}%")
-        self.metric_set("cost", f"耗时：{fmt_clock(cost)}")
-        self.metric_set("remain", "预计剩余：00:00:00")
-        self.log(f"编码完成，输出 {fmt_size(out_size)}，"
-                 f"耗时 {fmt_clock(cost)}")
+        # 先更新进度/状态/统计，再 _set_running(False)：
+        # 即使 _sync_controls 抛异常，进度也已显示 100%
+        try:
+            self.progress.setValue(100)
+            self.lbl_state.setText("编码完成")
+            self.lbl_state.setObjectName("stateOk")
+            self.metric_set("progress", "进度：100%")
+            self.metric_set("out_size",
+                            f"输出大小（最终）：{fmt_size(out_size)}")
+            self.metric_set("in_size", f"输入大小：{fmt_size(in_size)}")
+            self.metric_set("ratio", f"压缩率：{ratio:.1f}%")
+            self.metric_set("cost", f"耗时：{fmt_clock(cost)}")
+            self.metric_set("remain", "预计剩余：00:00:00")
+            self.log(f"编码完成，输出 {fmt_size(out_size)}，"
+                     f"耗时 {fmt_clock(cost)}")
+            runlog.log("ui", f"收到 finished_ok：size={out_size} "
+                             f"cost={cost:.2f}s")
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("on_finished_ok", e)
+        finally:
+            try:
+                self._set_running(False)
+            except Exception as e:  # noqa: BLE001
+                self._report_ui_error("on_finished_ok/_set_running", e)
         QMessageBox.information(
             self, "编码完成",
             f"编码完成。\n\n输入：{fmt_size(in_size)}\n"
@@ -1559,32 +1719,62 @@ class CompressorPage(QWidget):
             f"耗时：{fmt_clock(cost)}\n\n输出文件：\n{self.ed_output.text()}")
 
     def on_failed(self, err: str):
+        self._disarm_watchdog()
         if self.batch_active:
-            it = self.current_item
-            if it is not None:
-                it.status = "failed"
-                it.error = err
-                self.batch_n_failed += 1
-                self.log(f"  失败 {Path(it.input).name}：{err}")
-            self._batch_after_item()
+            try:
+                it = self.current_item
+                if it is not None:
+                    it.status = "failed"
+                    it.error = err
+                    self.batch_n_failed += 1
+                    self.log(f"  失败 {Path(it.input).name}：{err}")
+                runlog.log("ui", f"收到 failed：{err}")
+                self._batch_after_item()
+            except Exception as e:  # noqa: BLE001
+                self._report_ui_error("on_failed(batch)", e)
+                try:
+                    self._batch_finish("stopped")
+                except Exception as e2:  # noqa: BLE001
+                    self._report_ui_error("_batch_finish", e2)
             return
-        self._set_running(False)
-        self.lbl_state.setText("编码失败")
-        self.lbl_state.setObjectName("stateFail")
-        self.log(f"编码失败：{err}")
+        try:
+            self.lbl_state.setText("编码失败")
+            self.lbl_state.setObjectName("stateFail")
+            self.log(f"编码失败：{err}")
+            runlog.log("ui", f"收到 failed：{err}")
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("on_failed", e)
+        finally:
+            try:
+                self._set_running(False)
+            except Exception as e:  # noqa: BLE001
+                self._report_ui_error("on_failed/_set_running", e)
         QMessageBox.critical(self, "编码失败", err)
 
     def on_cancelled(self):
+        self._disarm_watchdog()
         if self.batch_active:
-            it = self.current_item
-            if it is not None:
-                it.status = "skipped"
-            self._batch_finish("stopped")
+            try:
+                it = self.current_item
+                if it is not None:
+                    it.status = "skipped"
+                runlog.log("ui", "收到 cancelled，批量停止")
+                self._batch_finish("stopped")
+            except Exception as e:  # noqa: BLE001
+                self._report_ui_error("on_cancelled(batch)", e)
             return
-        self._set_running(False)
-        self.lbl_state.setText("已取消")
-        self.lbl_state.setObjectName("stateIdle")
-        self.log("用户取消了编码任务。")
+        try:
+            self.lbl_state.setText("已取消")
+            self.lbl_state.setObjectName("stateIdle")
+            self.log("用户取消了编码任务。")
+            runlog.log("ui", "收到 cancelled")
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("on_cancelled", e)
+        finally:
+            try:
+                self._set_running(False)
+            except Exception as e:  # noqa: BLE001
+                self._report_ui_error("on_cancelled/_set_running", e)
 
     def log(self, text: str):
         self.txt_log.appendPlainText(text)

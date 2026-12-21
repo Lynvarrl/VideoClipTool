@@ -2,6 +2,41 @@
 
 本文件记录 VideoClipTool 的变更历史。格式参考 Keep a Changelog，版本暂按 `0.x` 递增。
 
+## [0.4.4] - 2026-12-22
+
+修复压片页长视频编完后卡在 99% 不结束的问题。
+
+### 修复（Fixed）
+
+- **长视频编码完成后卡在 99%、按钮仍为「取消」**（严重）
+  - 原因：收尾只依赖 `QProcess.finished` 单一信号且未接 `errorOccurred`；
+    槽函数内任何异常会让 `setValue(100)` 等显示更新被跳过（`pythonw` 下无控制台、
+    traceback 不可见）；批量分支结束时不把单文件进度条置 100；
+    `on_progress` 忽略了 ffmpeg 已给出的 `progress=end`。
+  - `worker.py`：连接 `errorOccurred`（FailedToStart / Crashed / Timedout /
+    WriteError / ReadError 映射为可读中文 `failed`）；新增 `_finalized` 幂等收尾，
+    `_on_finished` / `_on_error_occurred` / `cancel()` 汇入统一 `_finalize()`，
+    终态信号全局只发一次；所有槽函数用 try/except 包住，异常转 `failed` 而不吞收尾；
+    暴露 `is_finished()` / `last_outcome()` / `check_finished()`；
+    取消时进程已 NotRunning 也正常发 `cancelled`；每轮 `start()` 释放上一轮 QProcess。
+  - `page.py`：新增 1 秒轮询看门狗 `QTimer`——运行中而进程已退出/worker 已收尾但
+    未收到终态信号时，按退出码主动收尾；`on_progress` 使用 `info["ended"]` 做显示层
+    兜底置 100；成功/失败/取消槽先更新进度与状态文字、再经 try/finally 调
+    `_set_running(False)`，`_set_running` / `_sync_controls` 异常记入日志面板不中断收尾；
+    批量分支当前项结束同样把单文件进度条置 100。
+- **可诊断性**：新增 `compressor/runlog.py`，把编码开始、finished / errorOccurred、
+  看门狗触发、槽内异常（含 traceback）追加写入 `data/compressor_run.log`
+  （单文件上限 512 KiB，超限轮转为 `.1`），解决 `pythonw` 无控制台无法事后定位的问题。
+
+### 测试（Tests）
+
+- 新增 17 项（254 → 271）：`progress=end` 进度条置 100 且不越权改运行态、
+  worker 收尾信号幂等、各 `errorOccurred` 错误类型映射 failed、
+  进程已退出时 cancel 发 cancelled、真实启动失败（不存在程序）走 errorOccurred、
+  看门狗在进程已退出但无收尾信号时按退出码收尾（成功/失败两态）、
+  进程运行中看门狗不误触发、批量分支结束进度 100、
+  收尾路径 `_sync_controls` 抛异常仍完成收尾并置 100、运行日志写入与轮转。
+
 ## [0.4.3] - 2026-12-22
 
 ### 新增（Added）

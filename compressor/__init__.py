@@ -11,6 +11,7 @@
     util.py      格式化小工具
     presets.py   内置预设与读写
     worker.py    探测线程 / 转码工作器（QProcess）
+    runlog.py    运行日志（data/compressor_run.log，无控制台时事后诊断）
     queue.py     批量队列项
     page.py      CompressorPage：可嵌入宿主的界面页面
     paths.py     配置目录（可注入）
