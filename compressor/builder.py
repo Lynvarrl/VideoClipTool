@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .config import EncodeConfig
 from .dialects import ALL_DIALECTS, FAMILIES
+from .naming import DEFAULT_NAMING_TEMPLATE, render_output_stem
 from .tools import FFMPEG
 
 def scale_filter(cfg: EncodeConfig) -> str | None:
@@ -157,4 +158,5 @@ class CommandBuilder:
             ext = p.suffix or ".mp4"
         else:
             ext = FAMILIES[cfg.family]["ext"] or ".mp4"
-        return p.with_name(p.stem + "_out" + ext)
+        stem = render_output_stem(DEFAULT_NAMING_TEMPLATE, cfg, p.stem)
+        return p.with_name(stem + ext)

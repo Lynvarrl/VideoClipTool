@@ -33,3 +33,6 @@ Thumbs.db
 
 # 压片模块的运行时配置（预设可迁移/重建）
 data/
+
+# WorkBuddy 工作区记忆（本地会话记录，不入库）
+.workbuddy/

@@ -134,6 +134,51 @@ class TestCompressPage:
         assert "out.mp4" in text
 
 
+class TestOutputNaming:
+    """输出命名：默认带编码规格标签，模板占位符可自定义。"""
+
+    def test_batch_default_template_has_spec(self, window, tmp_path):
+        from compressor import EncodeConfig
+
+        page = window.compress_page
+        assert page.ed_naming.text() == "{name}_{spec}"
+        cfg = EncodeConfig(family="H.265 / HEVC", video_codec="libx265",
+                           quality=28, resolution_mode="720p")
+        out = page._queue_output_path(cfg, str(tmp_path / "片.mp4"), set())
+        assert Path(out).name == "片_libx265_crf28_720p.mp4"
+
+    def test_batch_custom_template_placeholders(self, window, tmp_path):
+        from compressor import EncodeConfig
+
+        page = window.compress_page
+        page.ed_naming.setText("{name}_{codec}_{rc}_{preset}_{audio}")
+        cfg = EncodeConfig(video_codec="libx264", quality=23, preset="slow",
+                           audio_codec="copy")
+        out = page._queue_output_path(cfg, str(tmp_path / "a.mp4"), set())
+        assert Path(out).name == "a_libx264_crf23_slow_acopy.mp4"
+
+    def test_single_file_auto_name_follows_config(self, window, tmp_path):
+        from compressor import EncodeConfig
+
+        page = window.compress_page
+        src = tmp_path / "clip.mp4"
+        src.write_bytes(b"")
+        page.output_manually_set = False
+        page.ed_input.setText(str(src))
+        page.ed_output.setText("")
+        page.apply_config(EncodeConfig(family="H.265 / HEVC",
+                                       video_codec="libx265", quality=28))
+        page._auto_output_ext()
+        assert Path(page.ed_output.text()).name == "clip_libx265_crf28.mp4"
+
+    def test_single_file_manual_name_not_overwritten(self, window, tmp_path):
+        page = window.compress_page
+        page.output_manually_set = True
+        page.ed_output.setText(str(tmp_path / "mine.mp4"))
+        page._auto_output_ext()
+        assert page.ed_output.text() == str(tmp_path / "mine.mp4")
+
+
 @pytest.mark.skipif(not LEGACY_FILE.is_file(),
                     reason="旧的独立压片工具不在原位，跳过搬迁等价性对比")
 class TestMigrationEquivalence:

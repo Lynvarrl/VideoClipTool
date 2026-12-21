@@ -36,8 +36,14 @@
   高级（Profile/Level/像素格式/Tune/GOP/B 帧/参考帧/Lookahead/AQ/线程，随编码器自动显隐）、
   原始参数（原样透传，如 `-movflags +faststart`）
 - **实时命令预览**：随时看到最终执行的完整 ffmpeg 命令
+- **按规格自动命名**：单文件与批量队列的默认输出名都会带上编码器与关键参数
+  （如 `旅行_hevc_nvenc_cq28_1080p.mp4`、`旅行_libx264_crf23_720p_30fps_aac160k.mp4`
+  ），一眼看出压制规格；参数变化时未手动改动的输出名会实时刷新
 - **批量队列**：添加文件/文件夹、统一输出目录、命名模板、整体进度、
-  单项失败不中断、可随时停止并给出总体压缩率汇总
+  单项失败不中断、可随时停止并给出总体压缩率汇总。命名模板支持
+  `{name}`（源主名）、`{spec}`（规格标签）、`{codec}`、`{rc}`、`{quality}`、
+  `{bitrate}`、`{preset}`、`{tune}`、`{profile}`、`{level}`、`{pix_fmt}`、
+  `{res}`、`{fps}`、`{audio}` 等占位符（默认模板 `{name}_{spec}`，也可自行改回 `{name}_out`）
 - **预设**：内置 7 个常用预设，可保存自己的配置；输出路径绝不与输入相同，同名自动加序号
 - 预设与上次配置保存在 `data/`（首次运行会从旧压片工具目录自动迁移，不删原件）
 
@@ -177,6 +183,7 @@ compressor/          压缩（压片）能力，由原「FFmpeg 压片工具」�
     registry.py      ffmpeg -encoders / -h encoder 运行时探测
     media.py         ffprobe 媒体信息（压片口径，独立于主项目）
     builder.py       命令构建（纯函数）
+    naming.py        输出文件命名（规格标签与模板占位符）
     util.py / presets.py / queue.py / worker.py / page.py / paths.py / tools.py
 models.py            数据模型与时间工具（不依赖 Qt/FFmpeg）
 probe_service.py     ffprobe 信息获取（含关键帧间隔估算）
@@ -188,7 +195,8 @@ tests/               pytest 测试
 
 ## 变更记录
 
-见 [CHANGELOG.md](CHANGELOG.md)。当前版本 0.4.0（2026-10-31）：并入压片工具、
+见 [CHANGELOG.md](CHANGELOG.md)。当前版本 0.4.3（2026-12-22）：压缩页输出文件按编码器与参数自动命名
+（规格标签 + 命名模板占位符）；0.4.2 Shift 加速步进；0.4.0 并入压片工具、
 顶部导航分「剪辑 / 压缩」两页；0.3.x 为界面重构（Claude 风格）、预览可调与
 `Ctrl+\`` 放大预览、可变字体无级字重；0.2.0 修复片段排序不同步、
 兼容模式奇数分辨率导出失败、超 24 小时视频时间码回绕等问题。
