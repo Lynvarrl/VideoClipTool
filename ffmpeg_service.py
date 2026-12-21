@@ -36,6 +36,9 @@ STATUS_SUCCESS = "success"
 STATUS_FAILED = "failed"
 STATUS_CANCELLED = "cancelled"
 
+# 输出文件名受支持的视频扩展名（导出前校验）
+SUPPORTED_OUTPUT_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".ts", ".webm", ".flv")
+
 # 兼容模式统一目标参数
 COMPAT_FPS = 30
 COMPAT_SAMPLE_RATE = 44100
@@ -475,8 +478,7 @@ def _check_project(project: Project, overwrite: bool) -> Optional[str]:
         return "请设置输出目录和输出文件名"
     if not os.path.isdir(out.directory):
         return f"输出目录不存在：{out.directory}"
-    if os.path.splitext(out.filename)[1].lower() not in (".mp4", ".mkv", ".mov",
-                                                         ".avi", ".ts", ".webm", ".flv"):
+    if os.path.splitext(out.filename)[1].lower() not in SUPPORTED_OUTPUT_EXTS:
         return f"输出文件名缺少受支持的扩展名：{out.filename}"
     if os.path.exists(out.output_path) and not overwrite:
         raise OutputExistsError(f"输出文件已存在：{out.output_path}")
@@ -672,3 +674,140 @@ def export_project(
         result.message = f"导出失败：{exc}"
         result.log.append(f"[错误] {result.message}")
         return result
+
+
+# ---------------------------------------------------------------------------
+# 整片直接拼接（不逐个探测源视频，一次 concat demuxer 流复制）
+# ---------------------------------------------------------------------------
+
+
+def export_concat_direct(
+    file_paths: List[str],
+    output_path: str,
+    cancel_event: threading.Event,
+    on_progress: ProgressCb,
+    on_log: LogCb,
+    *,
+    overwrite: bool = False,
+    temp_root: Optional[str] = None,
+) -> ExportResult:
+    """整片直接拼接：不逐个探测输入，只写一份 concat 清单并执行一次 ffmpeg。
+
+    等价于命令行::
+
+        ffmpeg -f concat -safe 0 -i list.txt -map 0:v:0 -map 0:a? -c copy out.mp4
+
+    与 ``export_project`` 的区别：没有逐片段裁剪/重编码阶段，不调用 ffprobe
+    探测输入视频，加入列表后即可立即拼接；仅以 ffmpeg 退出码与输出文件是否存在
+    且非空判断成败。适合把大量已切好的同参数片段按文件名顺序原样拼起来。
+    """
+    result = ExportResult(output_path=output_path or None)
+    result.log.append(
+        "处理方式：整片直接拼接（concat demuxer + 流复制，不重新编码、不逐个探测源视频）"
+    )
+    result.log.append(f"输出文件：{output_path}")
+    on_log("整片直接拼接：不逐个探测源视频，直接 concat + 流复制（不重新编码）")
+    on_log(f"输出文件：{output_path}")
+
+    if not file_paths:
+        result.message = "列表为空，请先添加至少一个视频。"
+        result.log.append(f"[错误] {result.message}")
+        return result
+    if not output_path:
+        result.message = "请设置输出目录和输出文件名"
+        result.log.append(f"[错误] {result.message}")
+        return result
+
+    out_dir = os.path.dirname(output_path) or "."
+    if not os.path.isdir(out_dir):
+        result.message = f"输出目录不存在：{out_dir}"
+        result.log.append(f"[错误] {result.message}")
+        return result
+    if os.path.splitext(output_path)[1].lower() not in SUPPORTED_OUTPUT_EXTS:
+        result.message = f"输出文件名缺少受支持的扩展名：{os.path.basename(output_path)}"
+        result.log.append(f"[错误] {result.message}")
+        return result
+    if os.path.exists(output_path) and not overwrite:
+        result.message = f"输出文件已存在：{output_path}"
+        result.log.append(f"[错误] {result.message}")
+        return result
+    for path in file_paths:
+        if not os.path.isfile(path):
+            result.message = f"视频文件不存在：{path}"
+            result.log.append(f"[错误] {result.message}")
+            return result
+
+    # 取消时只清理本次新建的半成品，绝不删用户原有文件
+    output_pre_existed = os.path.exists(output_path)
+    tmpdir = tempfile.mkdtemp(prefix="vidclip_", dir=temp_root)
+    result.log.append(f"临时目录：{tmpdir}")
+    try:
+        try:
+            list_path = os.path.join(tmpdir, "concat.txt")
+            write_concat_list(file_paths, list_path)
+            result.log.append(
+                f"→ concat 清单：{list_path}（{len(file_paths)} 个视频，按列表顺序）"
+            )
+            cmd = build_concat_command(list_path, output_path)
+            result.log.append(f"  命令：{display_command(cmd)}")
+            on_log(f"concat 清单：{list_path}（{len(file_paths)} 个视频，按列表顺序）")
+            on_log(f"命令：{display_command(cmd)}")
+
+            code, cancelled = run_ffmpeg(
+                cmd, 0, cancel_event, on_progress, on_log
+            )
+            if cancelled:
+                raise ExportCancelled()
+            if code != 0:
+                result.message = (
+                    f"拼接失败（ffmpeg 退出码 {code}）：各视频的编码/分辨率/音轨参数"
+                    "不一致时流复制拼接会失败，请展开日志查看 ffmpeg 报错，"
+                    "或改用「片段剪辑」的兼容模式重编码。"
+                )
+                result.log.append(f"[错误] {result.message}")
+                return result
+            if not (os.path.isfile(output_path) and os.path.getsize(output_path) > 0):
+                result.message = "导出失败：输出文件不存在或为空"
+                result.log.append(f"[错误] {result.message}")
+                return result
+
+            size_mb = os.path.getsize(output_path) / (1024 * 1024)
+            result.status = STATUS_SUCCESS
+            result.message = (
+                f"导出成功：{output_path}（{len(file_paths)} 个视频直接拼接，"
+                f"{size_mb:.1f} MB）"
+            )
+            result.log.append(f"[成功] {result.message}")
+            on_log(result.message)
+            return result
+
+        except ExportCancelled:
+            result.status = STATUS_CANCELLED
+            if not output_pre_existed:
+                try:
+                    if os.path.isfile(output_path):
+                        os.remove(output_path)
+                        result.log.append(f"[清理] 已删除未完成的输出文件：{output_path}")
+                except OSError as exc:
+                    result.log.append(f"[警告] 未能删除未完成的输出文件：{exc}")
+            result.message = "导出已取消"
+            result.log.append("[取消] 导出被用户取消")
+            return result
+
+    except FileNotFoundError as exc:
+        if shutil.which(FFMPEG_NAME) is None:
+            result.message = (
+                f"未找到 FFmpeg（{FFMPEG_NAME}）。请安装 FFmpeg 并加入 PATH，"
+                "或在 README 中查看配置方式。"
+            )
+        else:
+            result.message = f"导出失败：{exc}"
+        result.log.append(f"[错误] {result.message}")
+        return result
+    except Exception as exc:  # 兜底：任何未预期异常都归为失败
+        result.message = f"导出失败：{exc}"
+        result.log.append(f"[错误] {result.message}")
+        return result
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        result.log.append(f"已清理临时目录：{tmpdir}")
