@@ -118,14 +118,24 @@ CLIP_SUBTITLE = (
     "快速模式使用流复制，兼容模式统一重编码。"
 )
 WHOLE_SUBTITLE = (
-    "把一整批视频整段加入列表，按文件名自然排序，可拖拽调整顺序，确认后一键拼接；"
-    "不需要预览打点或逐条添加。"
+    "把一整批视频整段加入列表，按文件名自然排序，可拖拽调整顺序。"
+    "确认后直接一次流复制拼接（concat + copy），不逐个探测、不重新编码，立即可导出。"
 )
 
 
 def whole_clip_sort_key(clip: ClipItem):
     """整片拼接列表的默认排序键：文件名自然排序，同名时按完整路径兜底。"""
     return (natural_sort_key(clip.source_name), clip.source_path.casefold())
+
+
+def format_file_size(num_bytes: int) -> str:
+    """字节数转可读大小（B / KB / MB / GB / TB）。"""
+    size = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0:
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.2f} TB"
 
 
 def ms_to_qtime(ms: int) -> QTime:
@@ -252,9 +262,8 @@ class MainWindow(QMainWindow):
         self._source_errors: Dict[str, str] = {}
         self._probe_workers: List[ProbeWorker] = []
         self._clips: List[ClipItem] = []
-        # 整片拼接列表：每个视频整段作为一个片段（start=0, end=源时长）
+        # 整片拼接列表：每个视频整段作为一个片段（start=0, end=0；不探测时长）
         self._whole_clips: List[ClipItem] = []
-        self._whole_errors: Dict[str, str] = {}  # 整片视频探测失败原因
         self._whole_custom_order = False  # 用户手动拖过/移动过顺序后，新加入的视频不再整体重排
         self._mode = MODE_CLIP  # 剪辑页当前工作方式：片段剪辑 / 整片拼接
         self._export_worker: Optional[ExportWorker] = None
@@ -468,21 +477,21 @@ class MainWindow(QMainWindow):
         glay = QVBoxLayout(group)
         glay.setSpacing(6)
         hint = QLabel(
-            "一次选中多个视频，或把一批视频直接拖到窗口／列表即可加入。"
-            "默认按文件名自然排序（1、2、…、10），可拖拽行或用「上移 / 下移」调整顺序；"
-            "序号即最终拼接顺序。"
+            "一次选中多个视频，或把一批视频直接拖到窗口／列表即可加入，无需探测或逐个打点。"
+            "默认按文件名自然排序（1、2、…、10），可拖拽行或用「上移 / 下移」调整顺序，"
+            "序号即最终拼接顺序。点「开始导出」后直接按列表顺序一次流复制拼接"
+            "（同 ffmpeg -f concat -c copy），不重新编码。"
         )
         hint.setObjectName("faint")
         hint.setWordWrap(True)
         glay.addWidget(hint)
 
-        self.whole_table = WholeClipTable(0, 4)
-        self.whole_table.setHorizontalHeaderLabels(["#", "文件名", "时长", "媒体信息"])
+        self.whole_table = WholeClipTable(0, 3)
+        self.whole_table.setHorizontalHeaderLabels(["#", "文件名", "大小"])
         header = self.whole_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.whole_table.reorder_requested.connect(self._on_whole_reorder)
         self.whole_table.files_dropped.connect(self._on_whole_files_dropped)
         glay.addWidget(self.whole_table, 1)
@@ -493,14 +502,18 @@ class MainWindow(QMainWindow):
         """切换剪辑页的两种工作方式：片段剪辑 / 整片拼接。"""
         self._mode = MODE_WHOLE if index == 1 else MODE_CLIP
         self.mode_stack.setCurrentIndex(index)
-        if self._mode == MODE_WHOLE:
+        whole = self._mode == MODE_WHOLE
+        # 整片拼接固定为直接流复制拼接，不需要也不显示「模式」下拉
+        self.lbl_mode.setVisible(not whole)
+        self.cmb_mode.setVisible(not whole)
+        if whole:
             self.lbl_subtitle.setText(WHOLE_SUBTITLE)
             try:
                 self.player.pause()
             except Exception:  # noqa: BLE001
                 pass
             self.statusBar().showMessage(
-                "整片拼接：把一批视频拖入窗口或点「批量添加视频…」，确认顺序后开始导出", 6000
+                "整片拼接：把一批视频拖入窗口或点「批量添加视频…」，确认顺序后直接开始导出", 6000
             )
         else:
             self.lbl_subtitle.setText(CLIP_SUBTITLE)
@@ -859,8 +872,10 @@ class MainWindow(QMainWindow):
         row1.addWidget(self.edit_dir, 1)
         row1.addWidget(self.btn_browse)
         row1.addSpacing(6)
-        row1.addWidget(QLabel("模式"))
+        self.lbl_mode = QLabel("模式")
+        row1.addWidget(self.lbl_mode)
         self.cmb_mode = QComboBox()
+        self.cmb_mode.setToolTip("仅片段剪辑使用；整片拼接始终直接流复制拼接")
         self.cmb_mode.addItem("快速模式（流复制）", ExportMode.FAST)
         self.cmb_mode.addItem("兼容模式（重编码，边界精确）", ExportMode.COMPAT)
         self.cmb_mode.setMinimumWidth(190)
@@ -1032,7 +1047,7 @@ class MainWindow(QMainWindow):
         - 已在列表中的同一路径自动跳过；
         - 默认按文件名自然排序（1、2、…、10）；用户手动调过顺序后，
           新加入的视频按自然顺序追加到末尾，不打扰已有排列；
-        - 后台逐个探测媒体信息，完成前该行显示「探测中…」且不可导出。
+        - 不逐个探测：加入后即可直接导出（只读取文件大小用于显示）。
         """
         new_clips: List[ClipItem] = []
         existing = {c.source_path for c in self._whole_clips}
@@ -1057,26 +1072,19 @@ class MainWindow(QMainWindow):
             self._whole_clips.sort(key=whole_clip_sort_key)
         self._rebuild_whole_table()
         self._refresh_summary()
-        self._start_probe([c.source_path for c in new_clips])
         self._auto_fill_output(min(new_clips, key=whole_clip_sort_key).source_path)
 
-    def _whole_clip_index(self, path: str) -> int:
-        for i, clip in enumerate(self._whole_clips):
-            if clip.source_path == path:
-                return i
-        return -1
-
-    def _whole_status(self):
-        """返回 (探测中数量, 探测失败数量, 已就绪数量)。"""
-        pending = failed = ready = 0
+    def _whole_total_size(self) -> int:
+        total = 0
         for clip in self._whole_clips:
-            if clip.media is not None:
-                ready += 1
-            elif clip.source_path in self._whole_errors:
-                failed += 1
-            else:
-                pending += 1
-        return pending, failed, ready
+            try:
+                total += os.path.getsize(clip.source_path)
+            except OSError:
+                pass
+        return total
+
+    def _whole_paths(self) -> List[str]:
+        return [c.source_path for c in self._whole_clips]
 
     def _active_clips(self) -> List[ClipItem]:
         """当前剪辑方式下将要导出的片段列表。"""
@@ -1130,9 +1138,6 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.cmb_source.setItemText(idx, label)
             self._on_source_changed()
-        # 整片拼接列表里的视频不进入源下拉框：只刷新对应行，不打断当前预览
-        if self._whole_clip_index(path) >= 0:
-            self._on_whole_probed(path, media, error)
 
     def _on_source_changed(self, reset_marks: bool = False) -> None:
         path = self.cmb_source.currentData()
@@ -1575,23 +1580,19 @@ class MainWindow(QMainWindow):
         seq.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         name = QTableWidgetItem(clip.source_name)
         name.setToolTip(clip.source_path)
-        if clip.media is not None:
-            dur_text = clip.media.duration_text
-            info_text = clip.media.summary
-        elif clip.source_path in self._whole_errors:
-            dur_text = "—"
-            info_text = f"探测失败：{self._whole_errors[clip.source_path]}"
-        else:
-            dur_text = "—"
-            info_text = "探测中…"
-        dur = QTableWidgetItem(dur_text)
-        dur.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        info = QTableWidgetItem(info_text)
-        info.setToolTip(info_text)
+        try:
+            size = os.path.getsize(clip.source_path)
+            size_text = format_file_size(size)
+            size_tip = f"{size:,} 字节"
+        except OSError:
+            size_text = "—"
+            size_tip = "文件不存在或无法读取"
+        size_item = QTableWidgetItem(size_text)
+        size_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        size_item.setToolTip(size_tip)
         self.whole_table.setItem(row, 0, seq)
         self.whole_table.setItem(row, 1, name)
-        self.whole_table.setItem(row, 2, dur)
-        self.whole_table.setItem(row, 3, info)
+        self.whole_table.setItem(row, 2, size_item)
 
     def _rebuild_whole_table(self) -> None:
         """按 self._whole_clips 重建整片拼接表格（列表顺序即拼接顺序）。"""
@@ -1599,22 +1600,6 @@ class MainWindow(QMainWindow):
         for i, clip in enumerate(self._whole_clips):
             self.whole_table.insertRow(i)
             self._set_whole_row(i, clip)
-
-    def _on_whole_probed(self, path: str, media: Optional[MediaInfo], error: str) -> None:
-        """整片拼接列表里某个视频探测完成：整段作为一个片段，出点 = 源时长。"""
-        i = self._whole_clip_index(path)
-        if i < 0:
-            return
-        clip = self._whole_clips[i]
-        if media is not None:
-            clip.media = media
-            clip.end_ms = media.duration_ms
-            self._whole_errors.pop(path, None)
-        else:
-            self._whole_errors[path] = error or "探测失败"
-        if i < self.whole_table.rowCount():
-            self._set_whole_row(i, clip)
-        self._refresh_summary()
 
     def _on_whole_files_dropped(self, raw_paths: List[str]) -> None:
         paths, skipped = self._split_video_paths(raw_paths)
@@ -1637,13 +1622,6 @@ class MainWindow(QMainWindow):
             model.select(self.whole_table.model().index(r, 0), flags)
         if valid:
             self.whole_table.scrollToItem(self.whole_table.item(max(valid), 0))
-
-    def _forget_whole_path(self, path: str) -> None:
-        """从整片拼接列表移除某视频时，清掉它的探测错误与（不在源下拉里的）缓存。"""
-        self._whole_errors.pop(path, None)
-        if self.cmb_source.findData(path) < 0:
-            self._sources.pop(path, None)
-            self._source_errors.pop(path, None)
 
     def _on_whole_reorder(self, rows: List[int], insert_at: int) -> None:
         """拖拽重排：把选中的行整块移动到 insert_at 位置，再重建表格。"""
@@ -1702,8 +1680,7 @@ class MainWindow(QMainWindow):
             return
         for row in rows:
             if 0 <= row < len(self._whole_clips):
-                clip = self._whole_clips.pop(row)
-                self._forget_whole_path(clip.source_path)
+                self._whole_clips.pop(row)
         if not self._whole_clips:
             self._whole_custom_order = False
         self._rebuild_whole_table()
@@ -1721,8 +1698,6 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        for clip in self._whole_clips:
-            self._forget_whole_path(clip.source_path)
         self._whole_clips.clear()
         self._whole_custom_order = False
         self._rebuild_whole_table()
@@ -1742,30 +1717,10 @@ class MainWindow(QMainWindow):
         self.lbl_total.setText(f"片段 {len(self._clips)} 个 · 总时长 {format_ms_to_time(total)}")
         n = len(self._whole_clips)
         if n == 0:
-            self.lbl_whole_total.setText("视频 0 个 · 总时长 00:00:00.000")
+            self.lbl_whole_total.setText("视频 0 个")
         else:
-            pending, failed, ready = self._whole_status()
-            total_whole = sum(c.duration_ms for c in self._whole_clips)
-            zero = sum(1 for c in self._whole_clips
-                       if c.end_ms <= c.start_ms)
-            if pending == 0 and failed == 0:
-                if zero == 0:
-                    self.lbl_whole_total.setText(
-                        f"视频 {n} 个 · 总时长 {format_ms_to_time(total_whole)}")
-                else:
-                    self.lbl_whole_total.setText(
-                        f"视频 {n} 个 · 时长异常 {zero} 个（请删除后导出）")
-            else:
-                parts = [f"视频 {n} 个"]
-                if ready:
-                    parts.append(f"已就绪 {ready}/{n}")
-                if pending:
-                    parts.append(f"探测中 {pending}")
-                if failed:
-                    parts.append(f"探测失败 {failed}")
-                if zero:
-                    parts.append(f"时长异常 {zero}")
-                self.lbl_whole_total.setText(" · ".join(parts))
+            self.lbl_whole_total.setText(
+                f"视频 {n} 个 · 共 {format_file_size(self._whole_total_size())}")
         self._update_export_buttons()
 
     # ------------------------------------------------------------------
@@ -1785,55 +1740,18 @@ class MainWindow(QMainWindow):
                   self.btn_whole_delete, self.btn_whole_up, self.btn_whole_down,
                   self.btn_whole_sort, self.btn_whole_clear):
             w.setEnabled(not exporting)
-        can_export = bool(self._active_clips()) and not exporting
-        if can_export and self._mode == MODE_WHOLE:
-            pending, failed, _ready = self._whole_status()
-            can_export = (pending == 0 and failed == 0
-                          and all(c.end_ms > c.start_ms for c in self._whole_clips))
-        self.btn_export.setEnabled(can_export)
+        self.btn_export.setEnabled(bool(self._active_clips()) and not exporting)
         self.btn_cancel.setEnabled(exporting)
-
-    def _whole_ready_for_export(self) -> bool:
-        """整片拼接导出前检查：探测中 / 探测失败 / 零时长视频都给出明确提示。"""
-        pending, failed, _ready = self._whole_status()
-        if pending:
-            QMessageBox.warning(
-                self, "正在探测",
-                f"还有 {pending} 个视频正在读取媒体信息，请稍候再导出。",
-            )
-            return False
-        if failed:
-            names = [c.source_name for c in self._whole_clips
-                     if c.media is None and c.source_path in self._whole_errors]
-            lines = "\n".join(f"• {n}" for n in names[:8])
-            more = f"\n… 另有 {len(names) - 8} 个" if len(names) > 8 else ""
-            QMessageBox.warning(
-                self, "存在无法识别的视频",
-                f"有 {failed} 个视频探测失败，请从列表中删除后重试：\n{lines}{more}",
-            )
-            return False
-        zero = [c.source_name for c in self._whole_clips
-                if c.end_ms <= c.start_ms]
-        if zero:
-            lines = "\n".join(f"• {n}" for n in zero[:8])
-            QMessageBox.warning(
-                self, "视频时长异常",
-                "以下视频读取到的时长为 0，无法拼接，请删除后重试：\n" + lines,
-            )
-            return False
-        return True
 
     def _start_export(self) -> None:
         if self._exporting:
             return
-        clips = self._active_clips()
-        if not clips:
-            if self._mode == MODE_WHOLE:
-                QMessageBox.warning(self, "空项目", "请先添加至少一个视频。")
-            else:
-                QMessageBox.warning(self, "空项目", "请先添加至少一个片段。")
+        if self._mode == MODE_WHOLE:
+            self._start_whole_export()
             return
-        if self._mode == MODE_WHOLE and not self._whole_ready_for_export():
+        clips = self._clips
+        if not clips:
+            QMessageBox.warning(self, "空项目", "请先添加至少一个片段。")
             return
         directory = self.edit_dir.text().strip()
         filename = self.edit_name.text().strip()
@@ -1906,7 +1824,65 @@ class MainWindow(QMainWindow):
         self._export_worker = worker
         worker.start()
 
+    def _start_whole_export(self) -> None:
+        """整片拼接导出：不探测、不重编码，直接 concat 清单 + 流复制一次拼完。"""
+        paths = self._whole_paths()
+        if not paths:
+            QMessageBox.warning(self, "空项目", "请先添加至少一个视频。")
+            return
+        directory = self.edit_dir.text().strip()
+        filename = self.edit_name.text().strip()
+        if not directory or not os.path.isdir(directory):
+            QMessageBox.warning(self, "输出目录无效", "请选择有效的输出目录。")
+            return
+        if not filename:
+            QMessageBox.warning(self, "文件名无效", "请填写输出文件名。")
+            return
+        if os.path.splitext(filename)[1].lower() not in (
+                ".mp4", ".mkv", ".mov", ".avi", ".ts", ".webm", ".flv"):
+            QMessageBox.warning(
+                self, "文件名无效",
+                "文件名需包含受支持的扩展名（.mp4 / .mkv / .mov / .avi / .ts / .webm / .flv）。",
+            )
+            return
+        output_path = os.path.join(directory, filename)
+        overwrite = False
+        if os.path.exists(output_path):
+            answer = QMessageBox.question(
+                self, "输出文件已存在",
+                f"输出文件已存在：\n{output_path}\n\n是否覆盖？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            overwrite = True
+
+        self._exporting = True
+        self.progress.setRange(0, 0)  # 直接拼接没有总时长可算，显示忙碌动画
+        self.lbl_progress.setText("直接拼接中…")
+        self.log_view.clear()
+        self.log_section.set_expanded(True)
+        self.log_view.appendPlainText("===== 开始整片直接拼接 =====")
+        self.btn_open_folder.setEnabled(False)
+        self._update_export_buttons()
+        self.statusBar().showMessage("正在直接拼接…")
+
+        worker = ExportWorker(
+            overwrite=overwrite, parent=self,
+            direct_paths=paths, output_path=output_path,
+        )
+        worker.progress.connect(self._on_export_progress)
+        worker.log.connect(self._on_export_log)
+        worker.finished_export.connect(self._on_export_finished)
+        self._export_worker = worker
+        worker.start()
+
     def _on_export_progress(self, percent: float, stage: str) -> None:
+        if self.progress.maximum() == 0:
+            # 整片直接拼接：进度条为忙碌动画，不按百分比覆盖
+            self.lbl_progress.setText(f"直接拼接中… · {stage}")
+            return
         value = int(round(percent))
         self.progress.setValue(value)
         self.lbl_progress.setText(f"{value}% · {stage}")
@@ -1917,6 +1893,7 @@ class MainWindow(QMainWindow):
 
     def _on_export_finished(self, status: str, message: str, output_path: str) -> None:
         self._exporting = False
+        self.progress.setRange(0, 100)  # 整片直接拼接用忙碌模式，收尾恢复百分比
         self._update_export_buttons()
 
         if status == STATUS_SUCCESS:
@@ -1973,7 +1950,10 @@ class MainWindow(QMainWindow):
             "（1、2、…、10），无需预览打点或逐条添加；\n"
             "• 列表序号即拼接顺序：可拖动行、用「上移/下移」调整，"
             "「按文件名排序」可恢复自然排序；「删除选中 / 清空列表」可移除不需要的视频；\n"
-            "• 媒体信息探测完成后点「开始导出」；若快速模式参数不一致，按提示切到兼容模式即可。\n\n"
+            "• 不逐个探测视频、也无需选模式：点「开始导出」后直接按列表顺序一次流复制拼接"
+            "（等价于 ffmpeg -f concat -safe 0 -i 清单 -c copy 输出），加入列表即可立即导出；\n"
+            "• 若拼接失败（提示 ffmpeg 退出码非 0），通常是个别视频编码/分辨率/音轨参数不一致，"
+            "可展开日志查看报错，或改用「片段剪辑」的兼容模式重编码。\n\n"
             "预览画面：\n"
             "• 拖动画面下方的分隔条可调整预览区大小；\n"
             "• 按 Ctrl+`（或点画面右上角 ⤢、双击画面）放大预览，Esc 退出；\n"

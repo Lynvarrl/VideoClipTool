@@ -11,7 +11,7 @@ from typing import List, Optional
 
 from PySide6.QtCore import QThread, Signal
 
-from ffmpeg_service import ExportResult, export_project
+from ffmpeg_service import ExportResult, export_concat_direct, export_project
 from models import MediaInfo, Project
 from probe_service import ProbeError, probe_media
 
@@ -44,6 +44,11 @@ class ProbeWorker(QThread):
 class ExportWorker(QThread):
     """后台执行完整导出流程。
 
+    两种用法：
+      - 片段导出：传入 ``project``，走 裁剪 + concat 完整流程；
+      - 整片直接拼接：传入 ``direct_paths`` 与 ``output_path``，不探测输入，
+        一次 concat demuxer 流复制拼接。
+
     信号：
       progress(percent: float, stage: str) —— 总进度 0-100
       log(text: str)                         —— 日志行
@@ -54,9 +59,13 @@ class ExportWorker(QThread):
     log = Signal(str)
     finished_export = Signal(str, str, str)
 
-    def __init__(self, project: Project, overwrite: bool = False, parent=None):
+    def __init__(self, project: Optional[Project] = None, overwrite: bool = False,
+                 parent=None, *, direct_paths: Optional[List[str]] = None,
+                 output_path: str = ""):
         super().__init__(parent)
         self._project = project
+        self._direct_paths = list(direct_paths) if direct_paths is not None else None
+        self._direct_output = output_path
         self._overwrite = overwrite
         self._cancel = threading.Event()
 
@@ -88,13 +97,23 @@ class ExportWorker(QThread):
             self.log.emit(text)
 
         try:
-            result = export_project(
-                project,
-                self._cancel,
-                on_progress,
-                on_log,
-                overwrite=self._overwrite,
-            )
+            if self._direct_paths is not None:
+                result = export_concat_direct(
+                    self._direct_paths,
+                    self._direct_output,
+                    self._cancel,
+                    lambda pct: self.progress.emit(pct * 100.0, "整片直接拼接"),
+                    on_log,
+                    overwrite=self._overwrite,
+                )
+            else:
+                result = export_project(
+                    project,
+                    self._cancel,
+                    on_progress,
+                    on_log,
+                    overwrite=self._overwrite,
+                )
         except Exception as exc:  # 兜底：service 内已捕获，这里仅防御
             result = ExportResult(
                 status="failed", message=f"导出失败：{exc}", output_path=None
