@@ -9,6 +9,23 @@
 
 优先保证工作流简单、运行稳定、处理过程可控。
 
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/images/screenshot-editor.png"><img src="docs/images/screenshot-editor.png" alt="剪辑页 · 片段剪辑界面预览" width="400" /></a><br />
+      <sub><b>剪辑 · 片段剪辑</b>：导入源视频，在预览画面打点选段，调整顺序后拼接导出</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/images/screenshot-compressor.png"><img src="docs/images/screenshot-compressor.png" alt="压缩页界面预览" width="400" /></a><br />
+      <sub><b>压缩</b>：单文件或批量队列，配置编码器、质量与输出参数</sub>
+    </td>
+  </tr>
+</table>
+
+> 点击截图可查看原图。
+
 ## 功能一览
 
 - 顶部导航切换「剪辑 / 压缩」两页，共用同一套界面主题与窗口
