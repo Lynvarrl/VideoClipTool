@@ -23,6 +23,7 @@ from ffmpeg_service import FFMPEG_NAME
 from main_window import MainWindow
 from probe_service import FFPROBE_NAME
 from ui_kit import build_ui_font
+import win_perf
 
 
 def missing_tools() -> list[str]:
@@ -57,6 +58,10 @@ def _has_console() -> bool:
 
 
 def main() -> int:
+    # Windows 电源节流（EcoQoS）：窗口失焦/息屏后系统会把本进程及其子进程当后台
+    # 任务降速。启动即退出节流，ffmpeg 子进程随后在各自启动处单独解除。
+    win_perf.disable_power_throttling()
+
     app = QApplication(sys.argv)
     app.setApplicationName("视频裁剪拼接工具")
     app.setOrganizationName("VideoClipTool")

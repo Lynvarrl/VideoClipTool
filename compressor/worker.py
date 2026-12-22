@@ -17,6 +17,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QThread, Signal
 
+import win_perf
+
 from . import runlog
 from .media import probe_media
 from .util import parse_speed
@@ -67,6 +69,8 @@ class TranscodeWorker(QObject):
         self._cancelled = False
         self._finalized = False
         self._outcome: tuple[str, object] | None = None
+        self._awake = False          # 是否已声明「编码中，阻止睡眠」
+        self._perf_applied = False   # 是否已对当前 ffmpeg 进程解除电源节流
 
     # -------------------------------------------------- 状态查询
     def is_running(self) -> bool:
@@ -110,6 +114,7 @@ class TranscodeWorker(QObject):
         self._outcome = None
         self._stdout_buf = ""
         self._cur = {}
+        self._perf_applied = False
         # 释放上一轮的 QProcess（批量长队列避免子对象累积）
         old = self.process
         if old is not None:
@@ -127,9 +132,59 @@ class TranscodeWorker(QObject):
         self.process.readyReadStandardError.connect(self._on_stderr)
         self.process.finished.connect(self._on_finished)
         self.process.errorOccurred.connect(self._on_error_occurred)
+        self.process.started.connect(self._on_started)
         runlog.log("start", f"启动 ffmpeg：out={output_path} "
                             f"argv={' '.join(argv)}")
-        self.process.start(argv[0], argv[1:])
+        # 先声明「编码中」再启动进程：FailedToStart 的 errorOccurred 可能是同步
+        # 发出的，若放在 start() 之后会先收尾、后置位，导致防睡眠永远不释放
+        self._hold_awake()
+        try:
+            self.process.start(argv[0], argv[1:])
+        except Exception:
+            self._release_awake()
+            raise
+        # 部分情况下 start() 返回时进程已创建，先试一次；否则等 started 信号
+        self._on_started()
+
+    # -------------------------------------------------- 电源/性能保障
+    def _hold_awake(self):
+        """编码期间阻止系统睡眠/进入现代待机（允许息屏），并关闭宿主进程节流。"""
+        if self._awake:
+            return
+        self._awake = True
+        win_perf.disable_power_throttling()
+        if not win_perf.IS_WINDOWS:
+            return
+        ok = win_perf.begin_keep_awake()
+        runlog.log("perf",
+                   "编码期间阻止系统睡眠：成功" if ok else
+                   "编码期间阻止系统睡眠：失败（不影响编码）")
+
+    def _release_awake(self):
+        """编码结束（成功/失败/取消）恢复系统电源策略（幂等）。"""
+        if not self._awake:
+            return
+        self._awake = False
+        if win_perf.IS_WINDOWS:
+            win_perf.end_keep_awake()
+
+    def _on_started(self):
+        """ffmpeg 进程创建后立刻解除其电源节流（EcoQoS）。
+
+        Windows 的电源节流按进程生效、子进程不继承：不单独解除的话，
+        窗口不在前台或电脑息屏后 ffmpeg 会被系统按后台进程限速
+        （混合核心 CPU 上常被压到能效核），表现为编码骤降、CPU 占用变低。
+        """
+        if self._perf_applied or not win_perf.IS_WINDOWS:
+            return
+        proc = self.process
+        pid = proc.processId() if proc is not None else 0
+        if not pid:
+            return  # 进程尚未创建，等 QProcess.started 信号
+        self._perf_applied = True
+        ok = win_perf.apply_to_pid(pid)
+        runlog.log("perf", f"ffmpeg pid={pid} 解除电源节流："
+                           f"{'成功' if ok else '失败（继续编码）'}")
 
     def cancel(self):
         """请求取消；进程已结束（NotRunning）时直接按取消收尾。"""
@@ -156,6 +211,7 @@ class TranscodeWorker(QObject):
             return False
         self._finalized = True
         self._outcome = (kind, data)
+        self._release_awake()
         runlog.log("finalize", f"kind={kind} data={data!r}")
         try:
             if kind == "ok":

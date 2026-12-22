@@ -23,6 +23,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
 
+import win_perf
 from models import ClipItem, ExportMode, Project, ms_to_seconds
 from probe_service import FFPROBE_NAME, probe_media
 
@@ -350,6 +351,8 @@ def run_ffmpeg(
 ) -> Tuple[int, bool]:
     """执行 ffmpeg，返回 (退出码, 是否被取消)。
 
+    - 启动后立刻关闭子进程的电源节流（避免窗口不在前台/息屏时被系统降速）；
+    - 运行期间阻止系统睡眠（允许息屏），结束后恢复电源策略；
     - stdout 为 `-progress pipe:1` 的 key=value 进度块；
     - stderr 为日志（不当作错误文本处理）；
     - 取消时 terminate 子进程并回收管道。
@@ -361,7 +364,25 @@ def run_ffmpeg(
         stderr=subprocess.PIPE,
         creationflags=_no_window_flag(),
     )
+    # Windows 电源节流（EcoQoS）按进程生效：ffmpeg 子进程必须单独解除，否则宿主
+    # 窗口失焦或电脑息屏后 ffmpeg 会被系统限速，编码速度与 CPU 占用骤降。
+    win_perf.apply_to_popen(proc)
+    win_perf.begin_keep_awake()
+    try:
+        return _pump_ffmpeg(proc, total_duration_ms, cancel_event,
+                            on_progress, on_log)
+    finally:
+        win_perf.end_keep_awake()
 
+
+def _pump_ffmpeg(
+    proc: "subprocess.Popen[bytes]",
+    total_duration_ms: int,
+    cancel_event: threading.Event,
+    on_progress: ProgressCb,
+    on_log: LogCb,
+) -> Tuple[int, bool]:
+    """读取 ffmpeg 进度/日志直到进程退出（run_ffmpeg 的内层循环）。"""
     out_lines: "queue.Queue[bytes]" = queue.Queue()
     err_lines: "queue.Queue[bytes]" = queue.Queue()
     t_out = threading.Thread(target=_read_pipe, args=(proc.stdout, out_lines), daemon=True)

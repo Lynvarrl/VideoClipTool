@@ -12,6 +12,25 @@
   `FileNotFoundError`。现改用 `shlex.split(..., posix=False)` 并去掉首尾引号，
   该测试不再被误判为"本机已知无关失败"，全量测试恢复全绿。
 
+## [0.5.2] - 2026-12-22
+
+修复程序窗口不在前台、或电脑息屏一段时间后编码速度骤降、CPU 占用变低的问题（长视频压片/导出受益最明显）。
+
+### 修复（Fixed）
+
+- **后台/息屏编码降速**：根因是 Windows 的电源节流（Power Throttling / EcoQoS）——进程失去前台窗口或
+  系统空闲后会被当作后台任务限制 CPU 调度（混合核心 CPU 上常被压到能效核），ffmpeg 仍在运行却只吃到
+  一小部分算力。新增 `win_perf.py`（非 Windows 或 API 失败时全部安全空操作）：
+  - 启动时解除宿主进程的电源节流（`SetProcessInformation(ProcessPowerThrottling)`，StateMask 置 0）；
+  - `ffmpeg_service.run_ffmpeg()` 与压片 `TranscodeWorker` 在 ffmpeg 进程创建后按 PID 单独解除
+    （电源节流按进程生效，子进程不继承），窗口失焦/最小化/息屏后 ffmpeg 不再被系统限速；
+  - 编码期间调用 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` 阻止系统睡眠/进入
+    现代待机，**不阻止息屏**；成功、失败、取消及重复收尾都保证恢复一次（异常路径由 `finally` 兜底）；
+  - 压片运行日志 `data/compressor_run.log` 新增 `[perf]` 记录（防睡眠、解除节流是否成功、ffmpeg PID），
+    便于无控制台时事后排查。
+- **测试**：新增 10 项（301 → 311），覆盖非 Windows 空操作、当前进程/指定 PID/Popen 子进程解除节流、
+  防睡眠成对调用、`run_ffmpeg` 接线与异常恢复、压片 worker 的 PID 解除与收尾只恢复一次。
+
 ## [0.5.1] - 2026-12-22
 
 整片拼接改为「不逐个探测、不选模式」：加入列表即可导出，导出只执行一次 concat 流复制拼接。
