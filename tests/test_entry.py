@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -112,8 +113,18 @@ class TestMainEntry:
         assert proc.returncode == 0, proc.stdout + proc.stderr
         chosen = proc.stdout.strip()
         assert chosen, "未选中任何解释器"
-        # 选中的解释器必须真能 import PySide6
-        probe = chosen.split()
+        # 批处理输出的路径带首尾引号（如 "E:\...\pythonw.exe"），也可能带参数
+        # （如 pyw -3）。Windows 下不能直接 split()：引号会留在 argv[0] 里，
+        # subprocess 会把它当普通字符再转义一次，导致找不到文件。
+        if os.name == "nt":
+            probe = [
+                tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "\"'"
+                else tok
+                for tok in shlex.split(chosen, posix=False)
+            ]
+        else:
+            probe = shlex.split(chosen)
+        assert probe, f"无法解析解释器：{chosen!r}"
         check = subprocess.run(
             probe + ["-c", "import PySide6"], cwd=str(PROJECT_ROOT),
             capture_output=True, timeout=120,
