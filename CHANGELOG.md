@@ -2,6 +2,16 @@
 
 本文件记录 VideoClipTool 的变更历史。格式参考 Keep a Changelog，版本暂按 `0.x` 递增。
 
+## [未发布]
+
+### 修复（Fixed）
+
+- **修复 `tests/test_entry.py` 中批处理探测测试在 Windows 上的解析缺陷**：
+  `启动.bat --which` 输出的解释器路径带引号（如 `"E:\...\pythonw.exe"`），
+  测试原先用 `split()` 拆参数导致引号留在 `argv[0]`，`subprocess` 再转义一次后报
+  `FileNotFoundError`。现改用 `shlex.split(..., posix=False)` 并去掉首尾引号，
+  该测试不再被误判为"本机已知无关失败"，全量测试恢复全绿。
+
 ## [0.5.1] - 2026-12-22
 
 整片拼接改为「不逐个探测、不选模式」：加入列表即可导出，导出只执行一次 concat 流复制拼接。
