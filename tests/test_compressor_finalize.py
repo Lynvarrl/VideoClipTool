@@ -219,6 +219,24 @@ class TestWorkerFinalize:
         assert w.is_finished() is True
         assert w.last_outcome()[0] == "failed"
 
+    @pytest.mark.parametrize("size", [
+        2_147_483_647,   # int32 上限：约 2.0 GiB，边界值不溢出
+        2_147_483_648,   # 刚超过 int32 上限
+        10_780_722_443,  # 实际案例：10.04 GiB，Signal(int) 下会变成 -2104179445
+    ])
+    def test_finished_ok_signal_preserves_large_file_size(
+            self, qapp, size):
+        """大于 2 GiB 的输出文件字节数经 Qt 信号传递后不得变成负数。"""
+        from compressor.worker import TranscodeWorker
+
+        w = TranscodeWorker()
+        ok = []
+        w.finished_ok.connect(ok.append)
+        w._finalize("ok", size)
+
+        assert ok == [size]
+        assert w.last_outcome() == ("ok", size)
+
 
 class TestWatchdog:
     @pytest.mark.parametrize("exit_code, expect_text, kind", [
@@ -295,6 +313,56 @@ class TestPageFinishPaths:
         assert item.status == "done"
         assert page.batch_active is False
         assert page.lbl_state.text() == "批量完成"
+
+    def test_batch_totals_not_overflowing_for_multi_gib_outputs(
+            self, page, qapp, monkeypatch, tmp_path):
+        """回归截图案例：3 个 >7 GB 的成品累计后总输出不得为负、压缩率不得虚高。"""
+        from compressor.media import MediaInfo
+        from compressor.queue import QueueItem
+
+        in_sizes = [12_094_001_989, 12_058_659_970, 11_706_191_744]
+        out_sizes = [11_637_246_203, 7_610_216_688, 10_780_722_443]
+        items = [
+            QueueItem(
+                input=str(tmp_path / f"in{i}.mkv"),
+                output=str(tmp_path / f"out{i}.mkv"), status="running",
+                in_size=in_size,
+                media=MediaInfo(duration=100.0, size=in_size))
+            for i, in_size in enumerate(in_sizes)
+        ]
+        page.queue_items = items
+        page.batch_active = True
+        page.batch_stop = False
+        page.batch_n_done = 0
+        page.batch_n_failed = 0
+        page.batch_total_in = 0
+        page.batch_total_out = 0
+        page.batch_timer.start()
+        page._set_running(True)
+        # 本测试手动逐项投喂，不让 _batch_after_item 启动真实探测线程
+        monkeypatch.setattr(page, "_batch_after_item", lambda: None)
+
+        for it, out_size in zip(items, out_sizes):
+            page.current_item = it
+            page.worker._finalized = False  # 复用同一 worker 跑下一项
+            page.worker._finalize("ok", out_size)
+
+        assert [it.out_size for it in items] == out_sizes
+        assert page.batch_total_in == sum(in_sizes)
+        assert page.batch_total_out == sum(out_sizes)
+
+        popups = []
+        monkeypatch.setattr(
+            QMessageBox, "information",
+            staticmethod(lambda *a, **k: popups.append(a[2]) or
+                         QMessageBox.StandardButton.Ok))
+        page._batch_finish("completed")
+
+        assert len(popups) == 1
+        # 30,028,185,334 B = 27.97 GiB；相对 33.40 GiB 输入压缩率 16.3%
+        assert "总输出：27.97 GB" in popups[0]
+        assert "总压缩率：16.3%" in popups[0]
+        assert "-4331553034" not in popups[0]
 
     def test_finish_ok_survives_sync_controls_exception(
             self, page, qapp, monkeypatch):
