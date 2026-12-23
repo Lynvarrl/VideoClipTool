@@ -44,10 +44,12 @@ from .queue import QueueItem
 from .registry import CodecRegistry
 from .util import fmt_clock, fmt_size
 from .worker import ProbeThread, TranscodeWorker
+from ui_kit import install_wheel_scroll_filter
 
 class CompressorPage(QWidget):
     def __init__(self):
         super().__init__()
+        install_wheel_scroll_filter()
         self.setAcceptDrops(True)
 
         self.registry = CodecRegistry()

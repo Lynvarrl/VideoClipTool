@@ -22,7 +22,7 @@ from compressor import paths as compressor_paths
 from ffmpeg_service import FFMPEG_NAME
 from main_window import MainWindow
 from probe_service import FFPROBE_NAME
-from ui_kit import build_ui_font
+from ui_kit import build_ui_font, install_wheel_scroll_filter
 import win_perf
 
 
@@ -68,6 +68,8 @@ def main() -> int:
     app.setStyle("Fusion")
     # 界面字体：优先可变字体，可用时字重支持 100-900 无级调节
     app.setFont(build_ui_font(13))
+    # 普通滚轮统一滚页面，避免指针停在下拉框/数字框/滑块上时误改参数
+    install_wheel_scroll_filter(app)
 
     # 压片模块的预设/配置目录；首次运行会从旧的独立压片工具迁移（不删原件）
     compressor_paths.set_data_dir(

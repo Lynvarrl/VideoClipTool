@@ -63,6 +63,7 @@ from ui_kit import (
     ShiftWatcher,
     app_stylesheet,
     font_status_text,
+    install_wheel_scroll_filter,
 )
 
 from ffmpeg_service import (
@@ -254,6 +255,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        install_wheel_scroll_filter()
         self.setWindowTitle("视频裁剪拼接工具")
         # 初始尺寸在 _init_window_geometry() 中按屏幕可用区域计算
 
