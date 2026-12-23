@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSlider,
     QSplitter,
+    QTabBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -511,21 +512,22 @@ class PolicySplitter(QSplitter):
 
 
 class WheelScrollFilter(QObject):
-    """应用级滚轮分流：普通滚轮滚动外层滚动区，不误改指针下的选择控件。
+    """应用级滚轮分流：普通滚轮滚动外层滚动区，不误改指针下的选择控件/标签栏。
 
     覆盖下拉框（QComboBox）、数字/时间输入框（QAbstractSpinBox，含 QSpinBox /
-    QDoubleSpinBox / QTimeEdit）与滑块（QSlider）。这些控件默认会接受滚轮改值，
-    鼠标在页面上滚动时一旦停在它们上面就会意外改参数。
+    QDoubleSpinBox / QTimeEdit）、滑块（QSlider）与标签栏（QTabBar，Qt 默认允许
+    滚轮在标签栏上直接切换「基础 / 高级 / 原始参数」等页签）。这些控件默认会
+    接受滚轮改值/切换，鼠标在页面上滚动时一旦停在它们上面就会意外改变界面状态。
 
     约定：
     * 普通滚轮：把原始滚轮事件转发给最近的可滚动外层 ``QAbstractScrollArea``
       视口（直接改 scrollbar value 也能动，但会丢失触控板惯性/单步像素等细节，
-      所以重发原事件），控件值保持不变；不在滚动区内时直接吞掉，避免误改。
-    * Ctrl + 滚轮：不拦截，保留控件自身微调（想专门滚轮改值时有出口）。
+      所以重发原事件），控件值与当前页签保持不变；不在滚动区内时直接吞掉，避免误改。
+    * Ctrl + 滚轮：不拦截，保留控件自身微调与标签栏滚轮切换（想专门滚轮操作时保留出口）。
     * 下拉列表已展开：不拦截列表/弹窗上的滚轮，仍可正常滚动候选列表。
     """
 
-    _CONTROL_TYPES = (QComboBox, QAbstractSpinBox, QSlider)
+    _CONTROL_TYPES = (QComboBox, QAbstractSpinBox, QSlider, QTabBar)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if event.type() != QEvent.Type.Wheel:

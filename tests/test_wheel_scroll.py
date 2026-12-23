@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QTabWidget,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
@@ -276,6 +277,72 @@ class TestWheelPassthrough:
             win.deleteLater()
             qapp.processEvents()
 
+    def test_tab_bar_wheel_scrolls_page_not_switch_tab(self, qapp):
+        win = QWidget()
+        win.resize(440, 240)
+        outer = QVBoxLayout(win)
+        outer.setContentsMargins(0, 0, 0, 0)
+        sa = QScrollArea()
+        sa.setWidgetResizable(True)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        for _ in range(4):
+            lay.addWidget(_spacer(45))
+        tabs = QTabWidget()
+        for name in ("基础", "高级", "原始参数"):
+            page = QWidget()
+            pl = QVBoxLayout(page)
+            pl.addWidget(_spacer(160))
+            tabs.addTab(page, name)
+        lay.addWidget(tabs)
+        for _ in range(8):
+            lay.addWidget(_spacer(45))
+        sa.setWidget(body)
+        outer.addWidget(sa)
+        win.show()
+        qapp.processEvents()
+
+        bar = sa.verticalScrollBar()
+        assert bar.maximum() > 0
+        try:
+            tb = tabs.tabBar()
+            for idx in range(tabs.count()):
+                tabs.setCurrentIndex(idx)
+                bar.setValue(0)
+                _send_wheel(qapp, tb, delta_y=-120)
+                assert tabs.currentIndex() == idx
+                assert bar.value() > 0
+
+                bar.setValue(bar.maximum())
+                _send_wheel(qapp, tb, delta_y=120)
+                assert tabs.currentIndex() == idx
+                assert bar.value() < bar.maximum()
+        finally:
+            win.close()
+            win.deleteLater()
+            qapp.processEvents()
+
+    def test_ctrl_wheel_on_tab_bar_still_switches_tab(self, qapp):
+        win = QWidget()
+        lay = QVBoxLayout(win)
+        tabs = QTabWidget()
+        for name in ("基础", "高级", "原始参数"):
+            tabs.addTab(QWidget(), name)
+        lay.addWidget(tabs)
+        win.resize(420, 160)
+        win.show()
+        qapp.processEvents()
+        try:
+            tabs.setCurrentIndex(0)
+            _send_wheel(
+                qapp, tabs.tabBar(), delta_y=-120,
+                modifiers=Qt.KeyboardModifier.ControlModifier)
+            assert tabs.currentIndex() == 1
+        finally:
+            win.close()
+            win.deleteLater()
+            qapp.processEvents()
+
     def test_plain_label_wheel_unaffected(self, qapp, harness):
         from ui_kit import install_wheel_scroll_filter
 
@@ -318,6 +385,21 @@ class TestRealPagesWheelIntegration:
             _send_wheel(qapp, spn, delta_y=-120)
             assert spn.value() == before_spn
             assert bar.value() > 0
+
+            # 回归用户反馈：指针停在「基础 / 高级 / 原始参数」标签栏上滚轮不得切页
+            tabs = page.tabs
+            tb = tabs.tabBar()
+            for idx in range(tabs.count()):
+                tabs.setCurrentIndex(idx)
+                bar.setValue(0)
+                _send_wheel(qapp, tb, delta_y=-120)
+                assert tabs.currentIndex() == idx
+                assert bar.value() > 0
+
+                bar.setValue(bar.maximum())
+                _send_wheel(qapp, tb, delta_y=120)
+                assert tabs.currentIndex() == idx
+                assert bar.value() < bar.maximum()
         finally:
             page.shutdown()
             page.close()
