@@ -42,7 +42,7 @@ from .paths import last_config_path, preset_path
 from .presets import load_presets, save_presets
 from .queue import QueueItem
 from .registry import CodecRegistry
-from .util import fmt_clock, fmt_size
+from .util import fmt_bitrate, fmt_clock, fmt_size, parse_bitrate
 from .worker import ProbeThread, TranscodeWorker
 from ui_kit import install_wheel_scroll_filter
 
@@ -497,6 +497,7 @@ class CompressorPage(QWidget):
         items = (("progress", "进度", 0, 0), ("speed", "速度", 0, 1),
                  ("fps", "FPS", 0, 2), ("outsize", "输出大小", 0, 3),
                  ("elapsed_t", "已处理", 1, 0), ("remain", "预计剩余", 1, 1),
+                 ("bitrate", "比特率", 1, 2),
                  ("in_size", "输入大小", 2, 0),
                  ("out_size", "输出大小（最终）", 2, 1),
                  ("ratio", "压缩率", 2, 2), ("cost", "耗时", 2, 3))
@@ -1600,6 +1601,7 @@ class CompressorPage(QWidget):
         for key, text in (("progress", "进度"), ("speed", "速度"),
                           ("fps", "FPS"), ("outsize", "输出大小"),
                           ("elapsed_t", "已处理"), ("remain", "预计剩余"),
+                          ("bitrate", "比特率"),
                           ("in_size", "输入大小"),
                           ("out_size", "输出大小（最终）"),
                           ("ratio", "压缩率"), ("cost", "耗时")):
@@ -1627,6 +1629,9 @@ class CompressorPage(QWidget):
                     self.metric_set("remain", f"预计剩余：{fmt_clock(eta)}")
             self.metric_set(
                 "speed", f"速度：{info['speed'] if info['speed'] else '—'}")
+            self.metric_set(
+                "bitrate",
+                f"比特率：{fmt_bitrate(parse_bitrate(info.get('bitrate', '')))}")
             try:
                 self.metric_set("fps", f"FPS：{float(info['fps']):.1f}")
             except ValueError:
@@ -1701,6 +1706,11 @@ class CompressorPage(QWidget):
                             f"输出大小（最终）：{fmt_size(out_size)}")
             self.metric_set("in_size", f"输入大小：{fmt_size(in_size)}")
             self.metric_set("ratio", f"压缩率：{ratio:.1f}%")
+            dur = self.media.duration if self.media else 0
+            if dur > 0 and out_size > 0:
+                self.metric_set(
+                    "bitrate",
+                    f"比特率：{fmt_bitrate(out_size * 8 / 1000.0 / dur)}")
             self.metric_set("cost", f"耗时：{fmt_clock(cost)}")
             self.metric_set("remain", "预计剩余：00:00:00")
             self.log(f"编码完成，输出 {fmt_size(out_size)}，"
