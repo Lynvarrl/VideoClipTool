@@ -60,6 +60,11 @@ ASPECT_TOLERANCE = 0.01     # 宽高比差异超过 1% 视为不可比（拉伸�
 
 # 帧率对齐评价：只支持「原片帧率是成片的整数倍且更高」的抽帧
 FPS_RATIO_TOLERANCE = 0.02  # 整数倍判定容差（2%）
+# 严格模式下两侧帧率的相对误差容限：容器时长的小数位舍入会让
+# 695 帧 / 11.583s 读成 60.0017fps，与 60fps 只差 0.003%，并不是真的帧率不同
+FPS_SAME_TOLERANCE = 5e-4  # 0.05%
+# 严格模式下时长的附加容差：与 L2「允许的未配对帧数」保持同一预算
+# （少量补帧 / 尾部多一两帧不该在 L1 就被时长一项拦掉）
 
 # 低分区间聚合
 LOW_MARGIN = 3.0            # 低于本片中位数这么多分才算「相对偏低」
@@ -70,9 +75,16 @@ LOW_RANGE_MAX = 10          # 报告最多列出的区间数
 PROBE_FRACTIONS = (0.1, 0.3, 0.5, 0.7, 0.9)
 PROBE_MARGIN = 0.02        # 探针中位数 − 错位基线中位数 的最小可接受差
 STATIC_LEVEL = 0.98        # 两者都 ≥ 该值 → 画面过于静态，无法验证对齐
-# 帧率对齐评价的邻帧探针：成片同一帧对「参考前一/后一源帧」
-NEIGHBOR_MARGIN = 0.005    # 对齐方向中位数 − 邻帧方向中位数 的最小可接受差
-NEIGHBOR_BEST_RATIO = 0.6  # 至少这个比例的探针点上「对齐方向」要最好
+# 帧率对齐评价的邻帧探针：成片同一帧对参考的「同时间网格 / 相邻源帧」五方向比对。
+# ±1 个源帧是降帧率取帧相位的自由度（如 ffmpeg fps 滤镜在源首帧非 0 时固定取
+# 后一源帧）；±2 及以上、或最好方向在各探针点之间摇摆，都说明帧没有稳定对应，拒绝出分。
+NEIGHBOR_OFFSETS = (-2, -1, 0, 1, 2)
+NEIGHBOR_ACCEPT_OFFSETS = (-1, 0, 1)
+NEIGHBOR_LABELS = {-2: "前二源帧", -1: "前一源帧", 0: "同时间网格帧",
+                   1: "后一源帧", 2: "后二源帧"}
+NEIGHBOR_FILE_TAG = {-2: "prev2", -1: "prev", 0: "grid", 1: "next", 2: "next2"}
+NEIGHBOR_MARGIN = 0.005    # 最好方向中位数 − 次好方向中位数 的最小可接受差
+NEIGHBOR_BEST_RATIO = 0.6  # 至少这个比例的探针点上「最好方向」要唯一最好
 
 # L2 时间轴配对
 PAIR_RATIO_LIMIT = 0.005   # 允许的未配对比例（0.5%）
@@ -80,6 +92,7 @@ PAIR_ABS_LIMIT = 2         # 与比例取较大者
 GAP_FACTOR = 1.5           # 间隔 > 1.5×帧间隔 记为丢帧缺口（只做备注）
 PTS_MARGIN_BACK = 12.0     # 区间读取向前余量：seek 会落在更早的关键帧
 PTS_MARGIN_FWD = 25.0      # 向后余量
+TAIL_BACK_S = 5.0          # 末段 pts 读取回退秒数（测帧时间轴跨度用，seek 到末段读至文件尾）
 VERIFY_WINDOW_COUNT = 5    # 全量模式下的时间轴核对窗口数
 VERIFY_WINDOW_DUR = 30.0
 
@@ -96,6 +109,34 @@ def _to_float(value, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _opt_float(value) -> float | None:
+    """同 `_to_float`，但缺失 / `N/A` 时返回 None（用于区分「没有」与 0）。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() in ("N/A", "NAN", "UNKNOWN"):
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def parse_clock_duration(value) -> float:
+    """解析 ffprobe 的 `HH:MM:SS.fffffffff` 时长（Matroska 流标签 DURATION）。"""
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    parts = text.split(":")
+    if len(parts) != 3:
+        return _to_float(text)
+    try:
+        h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
+    except ValueError:
+        return 0.0
+    return max(0.0, h * 3600 + m * 60 + s)
 
 
 def _norm_color(value: str) -> str:
@@ -262,6 +303,12 @@ def pair_graph(main: str, scale: dict | None = None, decim: str = "") -> str:
     """拼 `[0:v][1:v]<main>` 滤镜图；需要时先缩放 / 抽帧对应一侧。
 
     顺序锁死不变：输入 0 = 失真（成片），输入 1 = 参考（原始）。
+
+    抽帧（帧率对齐评价）时两侧都归一化到同一时间基并各自 setpts=PTS-STARTPTS：
+    抽帧后的参考帧与成片网格可能差半个到一个源帧，不同容器的时间基也不同
+    （mkv 1/1000、mp4 1/15360、原片 1/16000）。不归零的话 framesync 会按
+    时间戳错配/补帧：实测 30fps 成片相位 1 时只出 347 帧、SSIM 0.889，
+    归零后 348 帧、SSIM 0.974（按帧序一一配对）。
     """
     if not scale and not decim:
         return f"[0:v][1:v]{main}"
@@ -272,7 +319,9 @@ def pair_graph(main: str, scale: dict | None = None, decim: str = "") -> str:
         parts.append(f"[0:v]scale={w}:{h}:flags={flags}[s0]")
         dist_label = "s0"
     if decim:
-        parts.append(f"[1:v]{decim}[d1]")
+        parts.append(f"[{dist_label}]settb=AVTB,setpts=PTS-STARTPTS[ds]")
+        dist_label = "ds"
+        parts.append(f"[1:v]{decim},settb=AVTB,setpts=PTS-STARTPTS[d1]")
         ref_label = "d1"
     if scale and scale["side"] == "ref":
         w, h, flags = scale["width"], scale["height"], scale["flags"]
@@ -284,13 +333,19 @@ def pair_graph(main: str, scale: dict | None = None, decim: str = "") -> str:
 
 # ---------------------------------------------------------------- 命令构建
 def build_probe_spec_command(path: str) -> list[str]:
-    """读一侧规格 + 全片逐帧 pts（`-count_packets` 不解码，但长视频要整文件读）。"""
+    """读一侧规格 + 全片逐帧 pts（`-count_packets` 不解码，但长视频要整文件读）。
+
+    Matroska（mkv / webm）的视频流**没有** stream.duration 字段，时长只在
+    stream_tags.DURATION 与 format.duration 里 —— 必须一并请求，否则成片时长
+    会读成 0.000s，L1 直接判「时长不一致」。
+    """
     return [
         FFPROBE, "-v", "error", "-select_streams", "v:0", "-count_packets",
         "-show_entries",
         "stream=width,height,pix_fmt,color_range,color_space,color_transfer,"
         "color_primaries,avg_frame_rate,r_frame_rate,start_time,duration,"
-        "nb_read_packets:packet=pts_time",
+        "nb_read_packets:stream_tags=DURATION:format=start_time,duration:"
+        "packet=pts_time",
         "-of", "json", str(path),
     ]
 
@@ -300,9 +355,32 @@ def build_spec_command(path: str) -> list[str]:
     return [
         FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries",
         "stream=width,height,pix_fmt,color_range,color_space,color_transfer,"
-        "color_primaries,avg_frame_rate,r_frame_rate,start_time,duration",
+        "color_primaries,avg_frame_rate,r_frame_rate,start_time,duration:"
+        "stream_tags=DURATION:format=start_time,duration",
         "-of", "json", str(path),
     ]
+
+
+def build_tail_pts_command(path: str, duration: float,
+                           back: float = TAIL_BACK_S) -> list[str]:
+    """只读文件**末段**的逐帧 pts（时长 ≤ `back` 的短片直接全读），代价极低。
+
+    用途：测「帧时间轴跨度」。容器时长字段口径因容器而异 —— MP4 的
+    stream.duration 是样本表（stts）求和，不含合成时间空档；MKV 的 DURATION
+    标签是「末帧 pts + 末帧时长」，含空档且按毫秒取整。同一批帧（实测 695 帧
+    60fps、末帧前有 0.05s 空档）在 MP4 里读 11.583s、在 MKV 里读 11.650s，
+    差 67ms，不是画面差异。逐帧 pts 不受容器记账口径影响：两边跨度都是 11.617s。
+
+    只有起点 > 0 才加 `-read_intervals "{start}%"`（只给起点 = 从该处读至文件尾）：
+    起点为 0 的区间（`"0.000%"`）在起始时间非 0 的 MP4 上实测偶发返回空包列表
+    （同一文件重复跑时好时坏），短片直接全读既便宜又稳定。
+    """
+    cmd = [FFPROBE, "-v", "error", "-select_streams", "v:0"]
+    start = float(duration) - max(1.0, float(back))
+    if start > 0:
+        cmd += ["-read_intervals", f"{start:.3f}%"]
+    cmd += ["-show_entries", "packet=pts_time", "-of", "json", str(path)]
+    return cmd
 
 
 def build_window_pts_command(path: str, start: float, dur: float) -> list[str]:
@@ -445,29 +523,85 @@ def build_baseline_command(ref: str, t: float, log_name: str,
     return cmd
 
 
-def build_neighbor_probe_command(dist: str, ref: str, t: float, offset: int,
-                                 dist_fps: float, ref_fps: float,
-                                 log_name: str) -> list[str]:
-    """L3 邻帧探针（帧率对齐评价专用）：成片在 t 的一帧 vs 参考在
-    t + offset × 源帧间隔 的一帧，offset 取 -1 / +1。
+def build_probe_calib_command(dist: str, seek: float) -> list[str]:
+    """L3 邻帧探针的校准步：测出成片在 ``seek`` 处**实际落到哪一帧**。
 
-    * 两侧都用**中点 seek**（目标帧时间 − 半个帧间隔）。直接 seek 到目标帧
-      时间会因为四舍五入把目标帧跳过（实测 1.5167 > 91/60 会落到下一帧）。
-    * 两侧各自 `setpts=PTS-STARTPTS`，强制 framesync 按帧序配对第一帧，
-      不受两侧 seek 后相对时间戳不一致的影响。
+    读 stdout 的 framecrc（`-an` 只保留视频流）：`-ss` 之后 ffmpeg 会把输出
+    时间戳减去 seek 值，所以首帧 pts 是相对量；`-enc_time_base 1/1000000`
+    把输出时间基固定到微秒（默认会量化到 1/帧率，精度不够分辨落点帧）。
+    滤镜里的 `settb=AVTB` 让帧时间戳先归一到 AV_TIME_BASE 再交给输出端。
+    """
+    return [FFMPEG, "-hide_banner", "-nostats",
+            "-ss", f"{max(0.0, float(seek)):.6f}", "-i", str(dist),
+            "-frames:v", "1", "-an",
+            "-vf", "settb=AVTB",
+            "-enc_time_base", "1/1000000",
+            "-f", "framecrc", "-"]
+
+
+def build_neighbor_probe_command(dist: str, ref: str, d_seek: float,
+                                 r_seek: float, log_name: str) -> list[str]:
+    """L3 邻帧探针（帧率对齐评价专用）：成片与参考各取 seek 处的**一帧**算 SSIM。
+
+    seek 点由调用方给定（不再共用同一个 t）：
+
+    * 成片侧 ``d_seek`` = 探针时间 − 半个成片帧间隔（中点 seek）；
+    * 参考侧 ``r_seek`` 由校准步得到成片落点帧序号 j 后换算：
+      ``ref.start_time + (k×j + offset)/ref.fps − 0.5/ref.fps``，
+      offset ∈ NEIGHBOR_OFFSETS。不能两侧用同一个 t：ffmpeg CLI 会先减去
+      容器 format.start_time，无音轨 mkv 与有音轨 mp4 的起始偏移不同，
+      同一个 t 在两侧会落到错开一帧的位置（实测 mkv 上整体误判 +1）。
+
+    * 两侧都用中点 seek（目标帧时间 − 半个帧间隔），避免四舍五入跳过目标帧；
+    * 两侧各自 `settb=AVTB,setpts=PTS-STARTPTS`，强制 framesync 按帧序配对
+      第一帧，不受两侧 seek 后相对时间戳不一致的影响；
     * 不加抽帧滤镜：要的就是参考的原始相邻源帧。
     """
     log_name = _check_log_name(log_name)
-    d_int = (1.0 / dist_fps) if dist_fps > 0 else 0.0
-    r_int = (1.0 / ref_fps) if ref_fps > 0 else 0.0
-    d_seek = max(0.0, float(t) - d_int / 2.0)
-    r_seek = max(0.0, float(t) + offset * r_int - r_int / 2.0)
-    lavfi = (f"[0:v]setpts=PTS-STARTPTS[d];[1:v]setpts=PTS-STARTPTS[r];"
+    lavfi = ("[0:v]settb=AVTB,setpts=PTS-STARTPTS[d];"
+             "[1:v]settb=AVTB,setpts=PTS-STARTPTS[r];"
              f"[d][r]ssim=stats_file={log_name}")
     return [FFMPEG, "-hide_banner", "-nostats",
-            "-ss", f"{d_seek:.6f}", "-i", str(dist),
-            "-ss", f"{r_seek:.6f}", "-i", str(ref),
+            "-ss", f"{max(0.0, float(d_seek)):.6f}", "-i", str(dist),
+            "-ss", f"{max(0.0, float(r_seek)):.6f}", "-i", str(ref),
             "-lavfi", lavfi, "-frames:v", "1", "-f", "null", "-"]
+
+
+def first_frame_offset(spec: VideoSpec) -> float:
+    """首帧在 ffmpeg CLI 滤镜时间轴上的位置（= start_time − format.start_time）。
+
+    ffmpeg 读入带 `-ss` 的文件时会把所有时间戳减去 format.start_time。有音轨
+    且音轨从 0 起的文件该项为 0；无音轨（或音轨晚于视频）的 mkv 该项是视频
+    起点本身。校准落点帧序号必须减去它，否则 j 会整体偏 1。
+    """
+    st = spec.start_time or 0.0
+    return max(0.0, st - (spec.format_start_time or 0.0))
+
+
+def neighbor_ref_seek(ref: VideoSpec, k: int, j_land: int, offset: int) -> float:
+    """校准出成片落点帧 j 后，参考侧第「k×j + offset」个源帧的中点 seek 时间。
+
+    源帧序号按 `流起始 start_time + 序号 / fps` 计（首帧序号 0），再减半个
+    源帧间隔做中点 seek；结果夹到 ≥ 0。
+    """
+    r_int = (1.0 / ref.fps) if ref.fps > 0 else 0.0
+    idx = int(k) * int(j_land) + int(offset)
+    return max(0.0, round((ref.start_time or 0.0) + idx * r_int - r_int / 2.0, 6))
+
+
+def calibration_frame(text: str, seek: float, first_offset: float,
+                      dist_fps: float) -> int | None:
+    """从校准步的 framecrc 输出算出成片落点帧序号 j（相对成片视频首帧）。
+
+    framecrc 的 pts 是**相对 -ss 的秒数**（微秒精度，见 build_probe_calib_command），
+    加回 seek 得 ffmpeg 滤镜时间轴上的绝对时间，再减首帧偏移 first_offset，
+    乘成片帧率四舍五入即帧序号。读不到 pts 或帧率未知时返回 None（不猜）。
+    """
+    pts = parse_framecrc_pts(text)
+    if not pts or dist_fps <= 0:
+        return None
+    abs_t = max(0.0, float(seek)) + pts[0]
+    return int(round(max(0.0, abs_t - first_offset) * dist_fps))
 
 
 def build_frame_pts_command(path: str, start: float = 0.0,
@@ -493,12 +627,28 @@ def build_frame_pts_command(path: str, start: float = 0.0,
 
 # ---------------------------------------------------------------- 解析
 def parse_probe_output(path: str, text: str) -> tuple[VideoSpec, list[float]]:
-    """解析规格命令（`build_probe_spec_command` / `build_spec_command`）的输出。"""
+    """解析规格命令（`build_probe_spec_command` / `build_spec_command`）的输出。
+
+    时长取值顺序：stream.duration（MP4 / TS 等）→ stream_tags.DURATION
+    （Matroska 流标签）→ format.duration（容器兜底）。MKV / WebM 的视频流
+    没有 duration 字段，只看 stream.duration 会把成片时长读成 0。
+    `format.duration` 含音轨尾部、口径比视频流略大，所以只作最后兜底。
+    """
     data = json.loads(text or "{}")
     streams = data.get("streams") or []
     if not streams:
         raise ValueError("未找到视频流")
     st = streams[0]
+    fmt = data.get("format") or {}
+    tags = {str(k).upper(): v for k, v in (st.get("tags") or {}).items()}
+    start_time = _opt_float(st.get("start_time"))
+    if start_time is None:
+        start_time = _to_float(fmt.get("start_time"))
+    duration = _opt_float(st.get("duration"))
+    if not duration or duration <= 0:
+        duration = parse_clock_duration(tags.get("DURATION"))
+    if duration <= 0:
+        duration = max(0.0, _to_float(fmt.get("duration")))
     spec = VideoSpec(
         path=str(path),
         width=int(st.get("width", 0) or 0),
@@ -510,9 +660,10 @@ def parse_probe_output(path: str, text: str) -> tuple[VideoSpec, list[float]]:
         color_primaries=st.get("color_primaries", "") or "",
         avg_frame_rate=st.get("avg_frame_rate", "") or "",
         r_frame_rate=st.get("r_frame_rate", "") or "",
-        start_time=_to_float(st.get("start_time")),
-        duration=_to_float(st.get("duration")),
+        start_time=start_time,
+        duration=duration,
         frame_count=int(st.get("nb_read_packets", 0) or 0),
+        format_start_time=_to_float(fmt.get("start_time")),
     )
     avg, r = parse_rate(spec.avg_frame_rate), parse_rate(spec.r_frame_rate)
     spec.is_vfr = bool(avg and r and abs(avg - r) > 1e-3 * max(avg, r))
@@ -538,6 +689,35 @@ def parse_window_pts(text: str, start: float, dur: float,
                   for p in (data.get("packets") or [])
                   if p.get("pts_time") is not None)
     return [v for v in vals if lo <= v <= hi]
+
+
+def parse_pts_json(text: str) -> list[float]:
+    """解析 ffprobe `packet=pts_time` 的 JSON 输出，返回升序时间戳（跳过缺失项）。"""
+    try:
+        data = json.loads(text or "{}")
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    vals = [_to_float(p.get("pts_time"))
+            for p in (data.get("packets") or [])
+            if isinstance(p, dict) and p.get("pts_time") is not None]
+    return sorted(vals)
+
+
+def timeline_duration_from_last_pts(spec: VideoSpec, pts: list[float]) -> float:
+    """由末段逐帧 pts 求帧时间轴跨度 = 末帧 pts + 一帧时长 − 首帧起点。
+
+    取 ``pts[-1]`` 而不是 ``pts[0]``：末段读取（`build_tail_pts_command`）是
+    seek 到关键帧后读至文件尾，``pts[0]`` 落在文件中段，不是首帧；首帧起点用
+    流规格里的 ``start_time``。读不到帧、帧率未知或跨度非正时返回 0（调用方
+    退回容器时长，不猜）。
+    """
+    if not pts or spec.fps <= 0:
+        return 0.0
+    interval = 1.0 / spec.fps
+    span = pts[-1] + interval - max(0.0, spec.start_time or 0.0)
+    return span if span > 0 else 0.0
 
 
 def parse_framecrc_pts(text: str) -> list[float]:
@@ -781,49 +961,81 @@ def judge_probe(times: list[float], probe_scores: list[float],
         f"探针中位数 {p:.3f} 接近错位基线 {b:.3f}，疑似时间轴错位")
 
 
-def judge_probe_neighbors(times: list[float], aligned: list[float],
-                          prev: list[float], next_: list[float]) -> ProbeResult:
-    """帧率对齐评价的 L3：三方向内容比对（同样是**风险探测**）。
+def _neighbor_medians_text(medians: dict[int, float]) -> str:
+    return " / ".join(f"{off:+d} 源帧 {medians[off]:.3f}" for off in NEIGHBOR_OFFSETS)
+
+
+def judge_probe_neighbors(times: list[float],
+                          scores: dict[int, list[float]]) -> ProbeResult:
+    """帧率对齐评价的 L3：五方向内容比对（同样是**风险探测**）。
 
     时间戳配对只能证明「抽帧后的参考帧落在成片时间网格上」，证明不了
     「成片这一帧的内容就是那个时间点的参考帧」——把参考前一帧的内容
     重新打上当前时间戳，时间戳照样对得上，但内容错位一个源帧。
-    所以要求：对齐方向的 SSIM 明显高于「前一 / 后一源帧」两个方向。
+    所以每个探针点都拿成片的**同一帧**去对参考的五个方向
+    （``NEIGHBOR_OFFSETS`` = -2 / -1 / 0 / +1 / +2 个源帧，0 即时间网格同帧）。
 
-    无法确认（画面过于静态）或疑似错位时都返回非 pass，由预检拒绝出分。
+    判定：
+
+    * 最好与次好方向都 ≥ STATIC_LEVEL → 画面过于静态，无法验证（inconclusive）；
+    * 最好方向属于 {-1, 0, +1}、中位数比次好方向高 ≥ NEIGHBOR_MARGIN、且在
+      ≥ NEIGHBOR_BEST_RATIO 的探针点上唯一最好 → pass，并记下
+      ``content_offset`` = 最好方向（成片这一帧实际对应的源帧偏移：+1 表示
+      成片第 j 帧的内容是参考第 k×j+1 帧，如 ffmpeg fps 滤镜在源首帧非 0 时
+      固定取后一源帧）；
+    * 其余（最好方向是 ±2，或方向在各探针点之间摇摆 / 差得不够）→ suspect：
+      成片帧与参考帧没有稳定的逐帧对应关系；
+    * 任一方向缺分 → failed。
     """
     n = len(times)
-    res = ProbeResult(times=list(times), probe_scores=list(aligned),
+    aligned = list(scores.get(0) or [])
+    res = ProbeResult(times=list(times), probe_scores=aligned,
                       baseline_scores=[], verdict="failed", detail="",
-                      neighbor_prev=list(prev), neighbor_next=list(next_))
-    if (n == 0 or len(aligned) != n or len(prev) != n or len(next_) != n):
+                      neighbor_prev=list(scores.get(-1) or []),
+                      neighbor_next=list(scores.get(1) or []),
+                      neighbor_prev2=list(scores.get(-2) or []),
+                      neighbor_next2=list(scores.get(2) or []))
+    if n == 0 or any(len(scores.get(off) or []) != n for off in NEIGHBOR_OFFSETS):
         res.detail = "邻帧探针未取得有效分数"
         return res
 
-    a = _median(aligned)
-    m = _median(prev)
-    x = _median(next_)
-    worst = max(m, x)
-    if a >= STATIC_LEVEL and worst >= STATIC_LEVEL:
+    medians = {off: _median(scores[off]) for off in NEIGHBOR_OFFSETS}
+    ranked = sorted(NEIGHBOR_OFFSETS, key=lambda off: (-medians[off], abs(off)))
+    best, second = ranked[0], ranked[1]
+    if medians[best] >= STATIC_LEVEL and medians[second] >= STATIC_LEVEL:
         res.verdict = "inconclusive"
-        res.detail = (f"画面过于静态（对齐 {a:.3f} / 邻帧 {worst:.3f}），"
-                      f"无法验证时间轴对齐")
+        res.detail = (f"画面过于静态（最好方向 {medians[best]:.3f} / "
+                      f"次好方向 {medians[second]:.3f}），无法验证帧对应关系")
         return res
 
-    gaps = [al - max(p, q) for al, p, q in zip(aligned, prev, next_)]
-    best = sum(1 for g in gaps if g > 0) / n
-    med_gap = _median(gaps)
-    if med_gap >= NEIGHBOR_MARGIN and best >= NEIGHBOR_BEST_RATIO:
+    wins = 0
+    for i in range(n):
+        values = [scores[off][i] for off in NEIGHBOR_OFFSETS]
+        top = max(values)
+        if values.count(top) == 1 and top == scores[best][i]:
+            wins += 1
+    gap = medians[best] - medians[second]
+    summary = _neighbor_medians_text(medians)
+    if (best in NEIGHBOR_ACCEPT_OFFSETS and gap >= NEIGHBOR_MARGIN
+            and wins / n >= NEIGHBOR_BEST_RATIO):
         res.verdict = "pass"
-        res.detail = (f"对齐方向中位数 {a:.3f} 高于邻帧"
-                      f"（前一源帧 {m:.3f} / 后一源帧 {x:.3f}），"
-                      f"{best * 100:.0f}% 的探针点对齐方向最好")
+        res.content_offset = best
+        res.detail = (
+            f"五方向比对（{summary}）：成片帧对应参考「{NEIGHBOR_LABELS[best]}」"
+            f"（偏移 {best:+d}，中位数 {medians[best]:.3f}），比次好方向高 "
+            f"{gap:.3f}，{wins}/{n} 个探针点唯一最好")
         return res
     res.verdict = "suspect"
-    res.detail = (f"对齐方向中位数 {a:.3f} 未明显高于邻帧"
-                  f"（前一源帧 {m:.3f} / 后一源帧 {x:.3f}，差 {med_gap:+.3f}，"
-                  f"仅 {best * 100:.0f}% 的探针点对齐方向最好）："
-                  f"成片内容可能相对时间戳错位一个源帧")
+    if best in NEIGHBOR_ACCEPT_OFFSETS:
+        res.detail = (
+            f"五方向比对（{summary}）：最好方向「{NEIGHBOR_LABELS[best]}」只比"
+            f"次好方向高 {gap:.3f}，{wins}/{n} 个探针点唯一最好 —— "
+            f"成片帧与参考帧没有稳定的逐帧对应关系")
+    else:
+        res.detail = (
+            f"五方向比对（{summary}）：成片帧最好地匹配参考「{NEIGHBOR_LABELS[best]}」"
+            f"（偏移 {best:+d}），错开不止 1 个源帧 —— "
+            f"成片帧与参考帧没有稳定的逐帧对应关系")
     return res
 
 
@@ -855,9 +1067,23 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
 
     tol = _time_tolerance(ref)
     interval = _frame_interval(ref)
+    dist_interval = _frame_interval(dist)
+    start_tol = tol
+    dur_tol = tol
     if compare == COMPARE_FRAME_MATCH:
-        # 帧率不同：时长/起始时间的容差放宽到两侧半个帧间隔的较大者
-        tol = max(tol, _time_tolerance(dist))
+        # 帧率不同：起始时间容差取两侧半个帧间隔的较大者；
+        # 时长容差再放宽到 2 个成片帧 —— 容器时长口径不同（是否计入首帧起点 /
+        # 末帧时长 / 尾部缺口），同一批帧在 mkv 里读出 11.633s、mp4 里 11.600s，
+        # 与原片 11.583s 差 17~50ms，都远小于 2 个成片帧（30fps → 66.7ms）
+        start_tol = max(tol, _time_tolerance(dist))
+        dur_tol = max(tol, 2.0 * dist_interval)
+    else:
+        # 严格模式：时长的附加容差与 L2「允许的未配对帧数」同一预算，
+        # 尾部补帧 / 多一两帧（如 60fps 成片 697 帧 vs 原片 695 帧）不在 L1 拦截
+        frames_est = (int(round((ref.timeline_duration or ref.duration) * ref.fps))
+                      if ref.fps > 0 else 0)
+        if frames_est > 0:
+            dur_tol = max(tol, unmatched_limit(frames_est) * interval)
 
     # ---- L1 流级
     if not skip_l1:
@@ -893,23 +1119,49 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
                 notes.append(
                     "本次为帧率对齐评价：参考先按绝对时间抽帧到成片帧率再比较")
         else:
-            add("L1", "fps", "帧率一致",
-                abs(parse_rate(ref.avg_frame_rate)
-                    - parse_rate(dist.avg_frame_rate)) <= 1e-6,
+            ref_fps = parse_rate(ref.avg_frame_rate)
+            dist_fps = parse_rate(dist.avg_frame_rate)
+            fps_ok = abs(ref_fps - dist_fps) <= FPS_SAME_TOLERANCE * max(
+                ref_fps, dist_fps, 1e-9)
+            add("L1", "fps", "帧率一致", fps_ok,
                 f"原始 {ref.avg_frame_rate or '未知'}，成片 {dist.avg_frame_rate or '未知'}"
-                + ("" if abs(parse_rate(ref.avg_frame_rate)
-                             - parse_rate(dist.avg_frame_rate)) <= 1e-6 else
+                + ("" if fps_ok else
                    "（原片帧率为成片整数倍且更高时，可改用帧率对齐评价）"))
         vfr_ok = not (ref.is_vfr or dist.is_vfr)
         add("L1", "vfr", "非可变帧率", vfr_ok,
             "" if vfr_ok else
             ("原始为可变帧率" if ref.is_vfr else "成片为可变帧率"))
-        add("L1", "duration", "时长一致",
-            abs(ref.duration - dist.duration) <= tol,
-            f"原始 {ref.duration:.3f}s，成片 {dist.duration:.3f}s"
-            f"（容差 {tol:.4f}s）")
+        # 时长判定优先用「帧时间轴跨度」（逐帧 pts 实测）：容器时长字段口径因容器
+        # 而异 —— MP4 的 stts 样本和不含合成时间空档，MKV 的 DURATION 计入末帧
+        # 时长并按毫秒取整，同一批帧两边能差好几帧（实测 11.583s vs 11.650s）。
+        # 两侧都有实测跨度时以跨度为唯一判据；否则（未测）退回容器时长。
+        use_span = bool(ref.timeline_duration > 0 and dist.timeline_duration > 0)
+        ref_dur = ref.timeline_duration if use_span else ref.duration
+        dist_dur = dist.timeline_duration if use_span else dist.duration
+        dur_diff = abs(ref_dur - dist_dur)
+        if use_span:
+            detail = (f"原始 {ref_dur:.3f}s（容器报告 {ref.duration:.3f}s），"
+                      f"成片 {dist_dur:.3f}s（容器报告 {dist.duration:.3f}s）"
+                      f"（帧时间轴跨度，容差 {dur_tol:.4f}s）")
+        else:
+            detail = (f"原始 {ref.duration:.3f}s，成片 {dist.duration:.3f}s"
+                      f"（容差 {dur_tol:.4f}s）")
+        add("L1", "duration", "时长一致", dur_diff <= dur_tol, detail)
+        if use_span and abs(ref.duration - dist.duration) > dur_tol:
+            notes.append(
+                f"容器报告时长不同（原始 {ref.duration:.3f}s，成片 "
+                f"{dist.duration:.3f}s，差 "
+                f"{abs(ref.duration - dist.duration) * 1000:.0f}ms）：MP4 等容器按"
+                f"样本表求和、不计帧间合成时间空档，MKV 的时长计入末帧时长并按毫秒"
+                f"取整，口径不同不能直接相减；按逐帧 pts 实测的帧时间轴跨度一致"
+                f"（{ref.timeline_duration:.3f}s / {dist.timeline_duration:.3f}s），"
+                f"时长以帧时间轴为准")
+        if tol < dur_diff <= dur_tol:
+            notes.append(
+                f"两侧时长相差 {dur_diff * 1000:.0f}ms，在容差范围内"
+                f"（容器时长口径差异 / 少量补帧），将按逐帧时间戳与内容探针验证对应关系")
         add("L1", "start_time", "起始时间一致",
-            abs(ref.start_time - dist.start_time) <= tol,
+            abs(ref.start_time - dist.start_time) <= start_tol,
             f"原始 {ref.start_time:.4f}s，成片 {dist.start_time:.4f}s")
         color_ok = all(_norm_color(getattr(ref, f)) == _norm_color(getattr(dist, f))
                        for f in ("color_range", "color_space", "color_transfer",
@@ -1090,35 +1342,39 @@ def run_probe(dist: str, ref: str, spec: VideoSpec,
 
 def run_probe_neighbors(dist: str, ref: str, ref_spec: VideoSpec,
                         dist_fps: float, workdir: str | Path,
-                        decim: dict | None = None) -> ProbeResult:
-    """跑完帧率对齐评价的 L3（三方向邻帧探针），返回判定结果。"""
+                        decim: dict | None = None,
+                        dist_spec: VideoSpec | None = None) -> ProbeResult:
+    """跑完帧率对齐评价的 L3（五方向邻帧探针），返回判定结果。
+
+    与 `QualityPipeline` 的步骤一致：每个探针点先跑校准步拿到成片落点帧 j，
+    再对该点参考的 k×j+offset（offset ∈ NEIGHBOR_OFFSETS）各算一次 SSIM。
+    `dist_spec` 缺省时首帧偏移按 0 处理（不推荐：无音轨 mkv 会偏 1 帧）。
+    """
     workdir = Path(workdir)
+    k = int((decim or {}).get("k", 1) or 1)
     times = probe_times(ref_spec)
     if dist_fps > 0:
         # 对齐到成片帧率网格：否则可能取到参考里被抽掉的那一帧
         times = [round(t * dist_fps) / dist_fps for t in times]
-    aligned: list[float] = []
-    prev: list[float] = []
-    next_: list[float] = []
+    first = first_frame_offset(dist_spec) if dist_spec is not None else 0.0
+    scores: dict[int, list[float]] = {off: [] for off in NEIGHBOR_OFFSETS}
     for i, t in enumerate(times):
-        jobs = (
-            (f"probe_{i}.log", aligned,
-             build_probe_command(dist, ref, t, f"probe_{i}.log", decim=decim)),
-            (f"neighbor_prev_{i}.log", prev,
-             build_neighbor_probe_command(dist, ref, t, -1, dist_fps,
-                                          ref_spec.fps,
-                                          f"neighbor_prev_{i}.log")),
-            (f"neighbor_next_{i}.log", next_,
-             build_neighbor_probe_command(dist, ref, t, 1, dist_fps,
-                                          ref_spec.fps,
-                                          f"neighbor_next_{i}.log")),
-        )
-        for name, bucket, cmd in jobs:
-            code, _, _ = _run(cmd, cwd=workdir, timeout=120)
+        d_seek = max(0.0, round(t - 0.5 / dist_fps, 6)) if dist_fps > 0 else t
+        code, out, _ = _run(build_probe_calib_command(dist, d_seek),
+                            cwd=workdir, timeout=120)
+        j_land = calibration_frame(out, d_seek, first, dist_fps) if code == 0 else None
+        if j_land is None:
+            continue                      # 缺分 → judge 返回 failed
+        for off in NEIGHBOR_OFFSETS:
+            name = f"neighbor_{NEIGHBOR_FILE_TAG[off]}_{i}.log"
+            r_seek = neighbor_ref_seek(ref_spec, k, j_land, off)
+            code, _, _ = _run(
+                build_neighbor_probe_command(dist, ref, d_seek, r_seek, name),
+                cwd=workdir, timeout=120)
             score = parse_probe_score(workdir / name) if code == 0 else None
             if score is not None:
-                bucket.append(score)
-    return judge_probe_neighbors(times, aligned, prev, next_)
+                scores[off].append(score)
+    return judge_probe_neighbors(times, scores)
 
 
 def fill_sizes(result: QualityResult, dist_path: str, ref_path: str) -> None:
@@ -1441,8 +1697,56 @@ class QualityPipeline:
                                 allow_unmatched=self.allow_unmatched,
                                 skip_timeline=True, compare=self.compare)
         if not pre.ok:
+            if self._needs_tail_probe(pre):
+                return self._append_tail_probe(ref, dist)
             self._reject(pre)
             return False
+        return self._after_l1(pre)
+
+    def _needs_tail_probe(self, pre: PrecheckResult) -> bool:
+        """L1 只有「时长一致」一项没过时，先别拒绝：容器时长口径不同（MP4 按样本表
+        求和、不计合成时间空档；MKV 计入末帧时长并按毫秒取整），同一批帧两边能
+        差出好几帧。改读末段逐帧 pts 求帧时间轴跨度再判一次。
+
+        帧率对齐评价（`COMPARE_FRAME_MATCH`）不走这条路：该模式下容差已按成片帧
+        放宽到 2 帧，且它的时长口径问题另有逐帧抽帧核对兜底。
+        """
+        if self.compare == COMPARE_FRAME_MATCH:
+            return False
+        failed = [c.name for c in pre.checks if not c.ok]
+        return failed == ["duration"]
+
+    def _append_tail_probe(self, ref: VideoSpec, dist: VideoSpec) -> bool:
+        self._append("读取末段帧时间戳（原始）",
+                     build_tail_pts_command(self.ref, ref.duration), False,
+                     lambda out: self._on_tail("ref", out))
+        self._append("读取末段帧时间戳（成片）",
+                     build_tail_pts_command(self.dist, dist.duration), False,
+                     lambda out: self._on_tail("dist", out))
+        return True
+
+    def _on_tail(self, side: str, stdout: str) -> bool:
+        """末段 pts 回来：写回该侧的帧时间轴跨度，两侧齐了就重新判 L1。"""
+        ref: VideoSpec = self._data["ref_spec"]
+        dist: VideoSpec = self._data["dist_spec"]
+        spec = ref if side == "ref" else dist
+        spec.timeline_duration = timeline_duration_from_last_pts(
+            spec, parse_pts_json(stdout))
+        if side != "dist":
+            return True
+        pre = evaluate_precheck(ref, dist, [], [], probe=None,
+                                require_probe=False,
+                                allow_unmatched=self.allow_unmatched,
+                                skip_timeline=True, compare=self.compare)
+        if not pre.ok:
+            self._reject(pre)
+            return False
+        return self._after_l1(pre)
+
+    def _after_l1(self, pre: PrecheckResult) -> bool:
+        """L1 通过后的主流程：确定缩放 / 抽帧方案、规划窗口、排时间轴核对步骤。"""
+        ref: VideoSpec = self._data["ref_spec"]
+        dist: VideoSpec = self._data["dist_spec"]
         self._data["l1_checks"] = pre.checks
         self._data["l1_notes"] = list(pre.notes)
 
@@ -1706,33 +2010,31 @@ class QualityPipeline:
         self._data["probe_times"] = times
         self._data["probe_scores"] = []
         self._data["baseline_scores"] = []
-        self._data["probe_prev_scores"] = []
-        self._data["probe_next_scores"] = []
+        self._data["probe_offset_scores"] = {off: [] for off in NEIGHBOR_OFFSETS}
+        self._data["probe_calib"] = {}
         total = len(times)
         for i, t in enumerate(times):
-            self._append(f"内容探针 {i + 1}/{total}",
-                         build_probe_command(self.dist, self.ref, t,
-                                             f"probe_{i}.log",
-                                             scale=self._scale,
-                                             decim=self._decim),
-                         False,
-                         lambda out, i=i: self._on_probe(f"probe_{i}.log",
-                                                         "probe_scores"))
             if neighbors:
-                # 帧率对齐评价：改成「前一 / 后一源帧」三方向比对，
-                # 时间戳配对证明不了内容没错位一个源帧
-                for tag, off, key, label in (
-                        ("prev", -1, "probe_prev_scores", "前一源帧"),
-                        ("next", 1, "probe_next_scores", "后一源帧")):
-                    self._append(
-                        f"邻帧探针（{label}）{i + 1}/{total}",
-                        build_neighbor_probe_command(
-                            self.dist, self.ref, t, off, dist.fps, ref.fps,
-                            f"neighbor_{tag}_{i}.log"),
-                        False,
-                        lambda out, i=i, key=key, tag=tag: self._on_probe(
-                            f"neighbor_{tag}_{i}.log", key))
+                # 帧率对齐评价：五方向内容比对（-2 / -1 / 0 / +1 / +2 源帧）。
+                # 先校准「成片在探针时间实际落到第几帧」，再拿参考的对应相邻
+                # 源帧来比 —— 两侧不能用同一个 t，容器起始偏移不同会错一帧。
+                d_seek = max(0.0, round(t - 0.5 / dist.fps, 6))
+                self._data["probe_calib"][i] = {"t": t, "d_seek": d_seek,
+                                                "j": None}
+                self._append(
+                    f"内容探针定位 {i + 1}/{total}",
+                    build_probe_calib_command(self.dist, d_seek),
+                    False,
+                    lambda out, i=i: self._on_probe_calib(i, out))
             else:
+                self._append(f"内容探针 {i + 1}/{total}",
+                             build_probe_command(self.dist, self.ref, t,
+                                                 f"probe_{i}.log",
+                                                 scale=self._scale,
+                                                 decim=self._decim),
+                             False,
+                             lambda out, i=i: self._on_probe(f"probe_{i}.log",
+                                                             "probe_scores"))
                 self._append(f"错位基线 {i + 1}/{total}",
                              build_baseline_command(self.ref, t,
                                                     f"baseline_{i}.log",
@@ -1745,6 +2047,41 @@ class QualityPipeline:
         return True
 
     # -------------------------------------------------- L3 探针
+    def _on_probe_calib(self, i: int, stdout: str) -> bool:
+        """校准步回来：算出成片落点帧 j，追加该点的 5 个邻帧方向探针。"""
+        ref: VideoSpec = self._data["ref_spec"]
+        dist: VideoSpec = self._data["dist_spec"]
+        cal = self._data["probe_calib"][i]
+        j_land = calibration_frame(stdout, cal["d_seek"],
+                                   first_frame_offset(dist), dist.fps)
+        cal["j"] = j_land
+        total = len(self._data["probe_times"])
+        k = int((self._decim or {}).get("k", 1) or 1)
+        if j_land is not None:
+            for off in NEIGHBOR_OFFSETS:
+                tag = NEIGHBOR_FILE_TAG[off]
+                log_name = f"neighbor_{tag}_{i}.log"
+                r_seek = neighbor_ref_seek(ref, k, j_land, off)
+                self._append(
+                    f"邻帧探针（{NEIGHBOR_LABELS[off]}）{i + 1}/{total}",
+                    build_neighbor_probe_command(self.dist, self.ref,
+                                                 cal["d_seek"], r_seek, log_name),
+                    False,
+                    lambda out, i=i, off=off, log_name=log_name:
+                    self._on_probe_offset(log_name, off))
+        elif self.idx >= len(self.steps) - 1:
+            # 最后一个探针点也没校准出来：没有后续步骤了，直接走判定（缺分 → failed）
+            return self._after_probes()
+        return True
+
+    def _on_probe_offset(self, log: str, off: int) -> bool:
+        score = parse_probe_score(self.workdir / log)
+        if score is not None:
+            self._data["probe_offset_scores"][off].append(score)
+        if self.idx >= len(self.steps) - 1:
+            return self._after_probes()
+        return True
+
     def _on_probe(self, log: str, key: str) -> bool:
         score = parse_probe_score(self.workdir / log)
         if score is not None:
@@ -1760,10 +2097,8 @@ class QualityPipeline:
         if neighbors:
             probe = judge_probe_neighbors(
                 self._data.get("probe_times", []),
-                self._data.get("probe_scores", []),
-                self._data.get("probe_prev_scores", []),
-                self._data.get("probe_next_scores", []))
-            title = "内容探针（邻帧三方向比对）"
+                self._data.get("probe_offset_scores", {}))
+            title = "内容探针（邻帧五方向比对）"
         else:
             probe = judge_probe(self._data.get("probe_times", []),
                                 self._data.get("probe_scores", []),
@@ -1783,8 +2118,36 @@ class QualityPipeline:
         if not ok:
             self._reject(pre)
             return False
+        self._apply_content_phase(probe)
         self.result.precheck = pre
         return self._append_window_steps(self._windows)
+
+    def _apply_content_phase(self, probe: ProbeResult) -> None:
+        """内容探针判定的源帧偏移 → 抽帧相位，供后续评分命令使用。
+
+        时间戳配对只能确定一个「时间网格相位」；成片若固定取的是网格后一
+        源帧（ffmpeg fps 滤镜在源首帧非 0 时的行为），内容相位 = 时间相位 +
+        内容偏移。评分的抽帧必须按**内容相位**抽，否则配到的全是错一帧的参考帧
+        （实测相位 1 时 SSIM 0.889 / VMAF 68，内容相位下 0.974 / 96）。
+        """
+        off = probe.content_offset
+        if not self._decim or off in (None, 0):
+            return
+        k = int(self._decim.get("k", 1) or 1)
+        ts_phase = int(self._decim.get("phase", 0))
+        new_phase = (ts_phase + int(off)) % k
+        if new_phase == ts_phase:
+            return
+        self._decim["ts_phase"] = ts_phase
+        self._decim["content_offset"] = int(off)
+        self._decim["phase"] = new_phase
+        self._plan_data["frame_match"] = dict(self._decim)
+        try:
+            qs.save_plan(self.workdir, self._plan_data)
+        except OSError:
+            pass
+        runlog.log("quality", f"帧率对齐：内容探针判定成片对应参考偏移 "
+                              f"{int(off):+d} 源帧，抽帧相位 {ts_phase} → {new_phase}")
 
     # -------------------------------------------------- 窗口评分
     def _append_window_steps(self, windows: list[qs.WindowSpec]) -> bool:
@@ -2034,10 +2397,15 @@ class QualityPipeline:
                     f"分数不可与严格模式的结果直接比较")
             if result.fps_align:
                 fa = result.fps_align
+                extra = ""
+                if fa.get("content_offset") not in (None, 0):
+                    extra = (f"；内容探针判定成片帧对应参考偏移 "
+                             f"{int(fa['content_offset']):+d} 源帧，"
+                             f"抽帧相位按内容对齐到 {fa.get('phase')}")
                 result.warnings.append(
                     f"本次为帧率对齐评价：原始 {fa.get('ref_fps', 0):.3f} fps → "
                     f"成片 {fa.get('dist_fps', 0):.3f} fps"
-                    f"（整数倍 {fa.get('k')}，相位 {fa.get('phase')}），"
+                    f"（整数倍 {fa.get('k')}，相位 {fa.get('phase')}{extra}），"
                     f"参考已抽帧到成片帧率后再比较；分数只反映编码损失，"
                     f"不含降帧率本身的损失，不可与严格模式或缩放评价的结果直接比较")
             if self._resumed:
@@ -2123,11 +2491,130 @@ def result_to_dict(result: QualityResult) -> dict:
 
 
 # ---------------------------------------------------------------- 报告
+def _plain_fps(value: float) -> str:
+    """摘要里的帧率写法：59.998 这类测量抖动直接写成 60，非整数保留两位。"""
+    if abs(value - round(value)) < 0.01:
+        return str(int(round(value)))
+    return f"{value:.2f}"
+
+
+def _plain_time_points(intervals: list[dict], limit: int = 4) -> str:
+    points: list[str] = []
+    for r in intervals[:limit]:
+        start, end = r.get("start_s", 0.0), r.get("end_s", 0.0)
+        if abs(end - start) < 0.005:
+            points.append(f"{start:.2f}s")
+        else:
+            points.append(f"{start:.2f}–{end:.2f}s")
+    text = "、".join(points)
+    if len(intervals) > limit:
+        text += f" 等 {len(intervals)} 处"
+    return text
+
+
+def _plain_summary_lines(result: QualityResult) -> list[str]:
+    """报告开头的白话摘要：只解释测量结果与口径，不下合格/不合格结论。"""
+    from .util import fmt_size
+
+    lines = ["【先看这里】"]
+    size_line = (f"体积从 {fmt_size(result.in_size)} 变成 "
+                 f"{fmt_size(result.out_size)}，节省了 {result.saved_ratio:.2f}%")
+    if result.in_bitrate and result.out_bitrate:
+        size_line += (f"；码率从 {result.in_bitrate / 1000:.0f} 降到 "
+                      f"{result.out_bitrate / 1000:.0f} kbps")
+    lines.append(f"  · 省了多少：{size_line}")
+
+    pre = result.precheck
+    if pre is not None and not pre.ok:
+        lines.append("  · 为什么没有分数：两侧画面没能确认一一对应，直接打分容易失真，"
+                     "所以这次主动不出分（不代表画质一定差）。")
+        if pre.reasons:
+            lines.append("  · 卡在哪里：")
+            for reason in pre.reasons[:3]:
+                lines.append(f"      - {reason}")
+        lines.append("  · 怎么办：如果是帧率或分辨率不一致，可以在面板换用对应的"
+                     "评价模式重试；每项检查为什么没过，见下方明细。")
+        return lines
+
+    v = result.vmaf
+    s = result.ssim
+    if v is not None:
+        quality_line = (f"VMAF 平均 {v.mean:.2f} / 100，最低 {v.minimum:.2f}")
+        if s is not None:
+            quality_line += f"；SSIM 平均 {s.mean_all:.4f}"
+        lines.append(f"  · 有多接近原片：{quality_line}")
+        lines.append("    （VMAF 越接近 100、SSIM 越接近 1，画面就越接近原片）")
+
+        stats = result.low_stats or {}
+        if result.low_intervals:
+            points = _plain_time_points(result.low_intervals)
+            weak = f"{points} 相对本片略低（最低 {v.minimum:.2f} 分）"
+        elif result.worst_frames:
+            worst_t = result.worst_frames[0].time_s
+            weak = f"最低分在约 {worst_t:.2f}s（{v.minimum:.2f} 分）"
+        else:
+            weak = f"最低分为 {v.minimum:.2f} 分"
+        lines.append(f"  · 哪里弱一点：{weak}")
+        if stats.get("total_frames"):
+            abs_frames = int(stats.get("abs_low_frames", 0) or 0)
+            abs_limit = float(stats.get("abs_threshold", ABS_LOW_VMAF))
+            if abs_frames:
+                lines.append(f"    其中有 {abs_frames} 个评分帧低于 {abs_limit:.0f} 分"
+                             "（绝对偏低），可重点回看这些位置。")
+            else:
+                lines.append(f"    评分帧里没有低于 {abs_limit:.0f} 分的画面。")
+
+    compare = result.compare or COMPARE_STRICT
+    if compare == COMPARE_FRAME_MATCH:
+        fa = result.fps_align or {}
+        ref_fps = float(fa.get("ref_fps") or (pre.ref.fps if pre and pre.ref else 0))
+        dist_fps = float(fa.get("dist_fps") or (pre.dist.fps if pre and pre.dist else 0))
+        fps_txt = (f"{_plain_fps(ref_fps)} → {_plain_fps(dist_fps)} fps"
+                   if ref_fps > 0 and dist_fps > 0 else "降低帧率")
+        lines.append(
+            f"  · 这次怎么比：原片帧率更高（{fps_txt}），已把原片抽帧对齐成片，"
+            "并按画面内容校准了取帧位置。")
+        lines.append("    注意：分数只反映压缩本身的损失，不包含降帧率的损失，"
+                     "不能直接拿去和严格模式的分数比。")
+    elif result.scaling:
+        sc = result.scaling
+        side = "把成片放大" if sc.get("side") == "dist" else "把原片缩小"
+        lines.append(f"  · 这次怎么比：两侧分辨率不同，先{side}到同一尺寸再比；"
+                     "分数不能直接和严格模式比。")
+    else:
+        lines.append("  · 这次怎么比：分辨率、帧率一致，原片和成片按同一时间点直接对比"
+                     "（严格模式）。")
+
+    sampling = result.sampling or {}
+    if sampling.get("mode") == "sampled":
+        scope = (f"抽样窗口（{sampling.get('window_count', 0)} 个窗口，覆盖 "
+                 f"{sampling.get('coverage', 0) * 100:.1f}% 时长，只代表抽到的片段）")
+    else:
+        scope = "全片范围"
+    detail_parts: list[str] = []
+    if v is not None:
+        detail_parts.append(f"VMAF 每 {v.n_subsample} 帧抽 1 帧评（共 {v.frames_scored} 帧）")
+    if s is not None:
+        detail_parts.append(f"SSIM 评了全部 {s.frames} 帧")
+    lines.append(f"  · 测了多少：{scope}" +
+                 ("；" + "，".join(detail_parts) if detail_parts else ""))
+
+    stats = result.low_stats or {}
+    if stats.get("total_frames"):
+        lines.append(
+            f"  · 阅读提示：下文的低分线（{stats.get('threshold', 0):.2f} 分）只是"
+            f"「比本片自己中位数低 {stats.get('margin', LOW_MARGIN):.0f} 分以上」，"
+            "不是合格线；「注意」主要是测量口径说明，不是报错。")
+    return lines
+
+
 def render_report(result: QualityResult) -> str:
     """把结果渲染成纯文本报告（UI 与演示共用）。不给任何合格判定。"""
     from .util import fmt_size
 
-    lines: list[str] = ["视频压缩质量报告", "━" * 30]
+    lines: list[str] = ["视频压缩质量报告", "━" * 30, ""]
+    lines.extend(_plain_summary_lines(result))
+    lines.extend(["", "─" * 30, "详细数据与测量口径", "─" * 30])
 
     lines.append("")
     lines.append("文件信息")
@@ -2244,8 +2731,12 @@ def render_report(result: QualityResult) -> str:
         lines.append(f"  帧率对齐        原始 {fa.get('ref_fps', 0):.3f} fps → "
                      f"成片 {fa.get('dist_fps', 0):.3f} fps"
                      f"（整数倍 {fa.get('k')}，相位 {fa.get('phase')}）")
+        co = fa.get("content_offset")
+        if co not in (None, 0):
+            lines.append(f"  内容相位        成片帧对应参考偏移 {int(co):+d} 源帧"
+                         f"（内容探针判定，抽帧相位按内容对齐到 {fa.get('phase')}）")
         lines.append("  抽帧规则        参考只保留绝对时间落在成片帧率网格上的帧"
-                     "（按时间锚定，源有丢帧缺口仍对齐）")
+                     "（按内容探针校准的相位锚定，两端时间基归零后按帧序配对）")
         lines.append("  说明            分数只反映编码损失，不含降帧率本身的损失；"
                      "不可与严格模式或缩放评价的结果直接比较")
     if sampling.get("mode") == "sampled":

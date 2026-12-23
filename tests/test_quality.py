@@ -912,14 +912,18 @@ def test_panel_full_mode_requires_confirmation(qt_app, clips, tmp_path,
 
 
 # ============================================================ 帧率对齐评价（批次 3）
-def _ref60() -> VideoSpec:
-    return _spec(avg_frame_rate="60/1", r_frame_rate="60/1", duration=3.0,
-                 frame_count=180)
+def _ref60(**kw) -> VideoSpec:
+    base = dict(avg_frame_rate="60/1", r_frame_rate="60/1", duration=3.0,
+                frame_count=180)
+    base.update(kw)
+    return _spec(**base)
 
 
-def _dist30() -> VideoSpec:
-    return _spec(avg_frame_rate="30/1", r_frame_rate="30/1", duration=3.0,
-                 frame_count=90)
+def _dist30(**kw) -> VideoSpec:
+    base = dict(avg_frame_rate="30/1", r_frame_rate="30/1", duration=3.0,
+                frame_count=90)
+    base.update(kw)
+    return _spec(**base)
 
 
 def test_plan_frame_match_only_accepts_integer_higher_fps():
@@ -960,7 +964,77 @@ def test_pair_graph_decimates_reference_branch_only():
                                     _ref60(), _dist30())
     vf = quality.decimate_filter(plan, 0.0, 0)
     graph = quality.pair_graph("libvmaf=x", None, vf)
-    assert graph == f"[1:v]{vf}[d1];[0:v][d1]libvmaf=x"
+    # 抽帧时两侧都归一到 AVTB 并 setpts 归零，强制按帧序配对
+    assert graph == (
+        f"[0:v]settb=AVTB,setpts=PTS-STARTPTS[ds];"
+        f"[1:v]{vf},settb=AVTB,setpts=PTS-STARTPTS[d1];"
+        f"[ds][d1]libvmaf=x")
+    # 不抽帧时保持原样，不加多余滤镜
+    assert quality.pair_graph("libvmaf=x", None, "") == "[0:v][1:v]libvmaf=x"
+
+
+def test_spec_commands_request_container_duration_and_start():
+    """Matroska 视频流没有 stream.duration：两个规格命令都要请求流标签与容器字段。"""
+    for cmd in (quality.build_spec_command("x.mkv"),
+                quality.build_probe_spec_command("x.mkv")):
+        entries = cmd[cmd.index("-show_entries") + 1]
+        assert "stream_tags=DURATION" in entries
+        assert "format=start_time,duration" in entries
+
+
+def test_parse_probe_output_mkv_duration_fallbacks():
+    # MKV/WebM：视频流没有 duration，只有流标签 DURATION（11.633 而非 format 的 11.7）
+    mkv = ("{\"streams\":[{\"width\":1440,\"height\":1080,\"pix_fmt\":\"yuv420p\","
+           "\"avg_frame_rate\":\"30/1\",\"r_frame_rate\":\"30/1\","
+           "\"start_time\":\"0.033000\","
+           "\"tags\":{\"DURATION\":\"00:00:11.633000000\"}}],"
+           "\"format\":{\"start_time\":\"0.033000\",\"duration\":\"11.700000\"}}")
+    spec, _ = quality.parse_probe_output("a.mkv", mkv)
+    assert spec.duration == pytest.approx(11.633, abs=1e-6)
+    assert spec.start_time == pytest.approx(0.033)
+    assert spec.format_start_time == pytest.approx(0.033)
+
+    # 流标签也没有时退回 format.duration；start_time 缺失时退回 format.start_time
+    bare = ("{\"streams\":[{\"width\":640,\"height\":360,"
+            "\"avg_frame_rate\":\"30/1\"}],"
+            "\"format\":{\"start_time\":\"0.500000\",\"duration\":\"4.200000\"}}")
+    spec2, _ = quality.parse_probe_output("b.webm", bare)
+    assert spec2.duration == pytest.approx(4.2)
+    assert spec2.start_time == pytest.approx(0.5)
+
+    # MP4：stream.duration 优先于流标签（两者口径不同时不能读标签）
+    mp4 = ("{\"streams\":[{\"width\":640,\"height\":360,"
+           "\"avg_frame_rate\":\"30/1\",\"start_time\":\"0.033008\","
+           "\"duration\":\"11.600000\","
+           "\"tags\":{\"DURATION\":\"00:00:99.000000000\"}}],"
+           "\"format\":{\"start_time\":\"0.000000\",\"duration\":\"11.633008\"}}")
+    spec3, _ = quality.parse_probe_output("c.mp4", mp4)
+    assert spec3.duration == pytest.approx(11.6)
+    assert spec3.format_start_time == pytest.approx(0.0)
+
+
+def test_calibration_frame_and_ref_seek():
+    crc = "#tb 0: 1/1000000\n0,      16276,      16276,    33333,  2332800, 0x88f517bd\n"
+    # 30fps mp4，视频首帧 0.033008、format 起点 0：seek 3.450033 落在第 103 帧
+    assert quality.calibration_frame(crc, 3.450033, 0.033008, 30.0) == 103
+    # 无音轨 mkv，首帧偏移为 0：同一 seek 落在第 104 帧
+    assert quality.calibration_frame(crc, 3.450033, 0.0, 30.0) == 104
+    assert quality.calibration_frame("", 1.0, 0.0, 30.0) is None
+
+    ref = _ref60()
+    ref.start_time = 0.03
+    # 成片第 103 帧 → 参考第 206±offset 个源帧（首帧 0.03 起）的中点 seek
+    assert quality.neighbor_ref_seek(ref, 2, 103, 0) == pytest.approx(
+        0.03 + 206 / 60 - 0.5 / 60, abs=1e-6)
+    assert quality.neighbor_ref_seek(ref, 2, 103, -1) == pytest.approx(
+        0.03 + 205 / 60 - 0.5 / 60, abs=1e-6)
+    assert quality.neighbor_ref_seek(ref, 2, 0, -2) == 0.0          # 夹到 ≥ 0
+
+    # 首帧偏移：start_time − format_start_time（不小于 0）
+    no_audio = _dist30(start_time=0.033, format_start_time=0.033)
+    with_audio = _dist30(start_time=0.033008, format_start_time=0.0)
+    assert quality.first_frame_offset(no_audio) == pytest.approx(0.0)
+    assert quality.first_frame_offset(with_audio) == pytest.approx(0.033008, abs=1e-6)
 
 
 def test_frame_match_command_locks_inputs_and_adds_passthrough():
@@ -1017,38 +1091,236 @@ def test_precheck_frame_match_l1_rules():
 
 
 def test_judge_probe_neighbors_verdicts():
-    times = [0.1, 0.3, 0.5, 0.7, 0.9]
-    aligned = [0.967, 0.968, 0.964, 0.969, 0.966]
-    prev = [0.935] * 5
-    nxt = [0.939] * 5
-    assert quality.judge_probe_neighbors(times, aligned, prev, nxt).verdict == "pass"
+    times = [0.3, 0.9, 1.5, 2.1, 2.7]
 
-    # 成片内容相对时间戳错位一个源帧：对齐方向反而不是最好
-    offset = quality.judge_probe_neighbors(times, [0.942] * 5, [0.926] * 5,
-                                           [0.966] * 5)
-    assert offset.verdict == "suspect"
-    assert "错位一个源帧" in offset.detail
+    def scores(grid, prev2, prev, next_, next2):
+        return {-2: [prev2] * 5, -1: [prev] * 5, 0: [grid] * 5,
+                1: [next_] * 5, 2: [next2] * 5}
 
-    static = quality.judge_probe_neighbors(times, [0.99] * 5, [0.99] * 5,
-                                           [0.99] * 5)
+    # 时间网格同帧最好 → pass，内容偏移 0
+    ok = quality.judge_probe_neighbors(times, scores(0.967, 0.90, 0.935, 0.939, 0.90))
+    assert ok.verdict == "pass" and ok.content_offset == 0
+
+    # 成片帧固定对应参考的后一源帧（ffmpeg fps 滤镜在源首帧非 0 时的常态）：
+    # 后一源帧最好且优势明显 → pass，content_offset=+1（由评分阶段换相位校准）
+    nxt = quality.judge_probe_neighbors(
+        times, scores(0.889, 0.83, 0.888, 0.973, 0.940))
+    assert nxt.verdict == "pass" and nxt.content_offset == 1
+    assert "后一源帧" in nxt.detail and "偏移 +1" in nxt.detail
+
+    prev = quality.judge_probe_neighbors(
+        times, scores(0.889, 0.940, 0.973, 0.888, 0.83))
+    assert prev.verdict == "pass" and prev.content_offset == -1
+
+    # 最好方向是 ±2 源帧：错开不止 1 个源帧 → suspect（不再说「错位一个源帧」）
+    far = quality.judge_probe_neighbors(
+        times, scores(0.891, 0.967, 0.908, 0.876, 0.855))
+    assert far.verdict == "suspect" and far.content_offset is None
+    assert "错开不止 1 个源帧" in far.detail
+    assert "没有稳定的逐帧对应关系" in far.detail
+
+    # 方向在各探针点之间摇摆：同帧与后一帧互有胜负、中位数打平 → suspect
+    swing = {-2: [0.90] * 5, -1: [0.90] * 5,
+             0: [0.95, 0.95, 0.94, 0.94, 0.94],
+             1: [0.94, 0.94, 0.95, 0.94, 0.94], 2: [0.90] * 5}
+    shaky = quality.judge_probe_neighbors(times, swing)
+    assert shaky.verdict == "suspect" and shaky.content_offset is None
+    assert "没有稳定的逐帧对应关系" in shaky.detail
+
+    static = quality.judge_probe_neighbors(
+        times, scores(0.99, 0.99, 0.99, 0.99, 0.99))
     assert static.verdict == "inconclusive"
 
-    short = quality.judge_probe_neighbors(times, aligned[:2], prev, nxt)
-    assert short.verdict == "failed"
+    missing = quality.judge_probe_neighbors(
+        times, {-2: [0.9] * 5, -1: [0.9] * 5, 0: [0.97] * 5, 1: [0.9] * 5,
+                2: [0.9] * 2})
+    assert missing.verdict == "failed"
 
 
-def test_neighbor_probe_command_uses_midpoint_seeks():
-    cmd = quality.build_neighbor_probe_command("d.mp4", "r.mp4", 1.5, -1,
-                                               30.0, 60.0, "n.log")
+def test_neighbor_probe_commands_use_explicit_seeks():
+    calib = quality.build_probe_calib_command("d.mkv", 3.450033)
+    assert calib[calib.index("-ss") + 1] == "3.450033"
+    assert calib[calib.index("-frames:v") + 1] == "1"
+    assert calib[calib.index("-enc_time_base") + 1] == "1/1000000"
+    assert "showinfo" not in " ".join(calib)
+    assert calib[-3:] == ["-f", "framecrc", "-"]
+    assert "-an" in calib
+
+    cmd = quality.build_neighbor_probe_command("d.mp4", "r.mp4", 3.4497,
+                                               3.408333, "n.log")
     seeks = [float(cmd[i + 1]) for i, a in enumerate(cmd) if a == "-ss"]
-    assert seeks[0] == pytest.approx(1.5 - 0.5 / 30.0, abs=1e-5)
-    assert seeks[1] == pytest.approx(1.5 - 1.5 / 60.0, abs=1e-5)
+    assert seeks == [pytest.approx(3.4497, abs=1e-6),
+                     pytest.approx(3.408333, abs=1e-6)]
     inputs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
     assert inputs == ["d.mp4", "r.mp4"]
     lavfi = cmd[cmd.index("-lavfi") + 1]
+    assert lavfi.count("settb=AVTB") == 2
     assert lavfi.count("setpts=PTS-STARTPTS") == 2
     assert "select=" not in lavfi                       # 邻帧探针不抽帧
     assert "-fps_mode" not in cmd
+
+
+def test_precheck_tolerates_measured_fps_and_duration_rounding():
+    """实测素材：60.0017fps vs 60fps（相对差 0.003%）、时长差 17~50ms 都该放行。"""
+    ref = _ref60(avg_frame_rate="695000/11583", r_frame_rate="60/1",
+                 start_time=0.03, duration=11.583, format_start_time=0.0)
+    # 严格模式：60fps 成片 697 帧，尾部多 2 帧（33.7ms）
+    dist60 = _spec(avg_frame_rate="60/1", r_frame_rate="60/1", start_time=0.033008,
+                   duration=11.616667, frame_count=697)
+    pts60 = [i / 60 for i in range(697)]
+    pre = quality.evaluate_precheck(ref, dist60, pts60, pts60,
+                                    probe=_pass_probe())
+    assert pre.ok is True, pre.reasons
+
+    # 24fps 之类真的帧率不同仍拒绝
+    bad = quality.evaluate_precheck(ref, _spec(avg_frame_rate="24/1",
+                                               r_frame_rate="24/1"),
+                                    [], [], probe=_pass_probe(),
+                                    skip_timeline=True)
+    assert bad.ok is False and bad.code == "fps"
+
+    # 帧率对齐模式：mkv 时长口径 11.633 vs 原片 11.583（差 50ms）→ 通过
+    dist30_mkv = _dist30(start_time=0.033, duration=11.633,
+                         format_start_time=0.033, frame_count=348)
+    fm = quality.evaluate_precheck(ref, dist30_mkv, [], [], probe=_pass_probe(),
+                                   skip_timeline=True,
+                                   compare=quality.COMPARE_FRAME_MATCH)
+    assert fm.ok is True, fm.reasons
+    assert any("容器时长口径" in n for n in fm.notes)
+
+    # 旧 -r 30 压出来的 mkv（350 帧、11.666s，差 83ms）仍被拦
+    bad_mkv = _dist30(start_time=0.0, duration=11.666,
+                      format_start_time=0.0, frame_count=350)
+    fm_bad = quality.evaluate_precheck(ref, bad_mkv, [], [], probe=_pass_probe(),
+                                       skip_timeline=True,
+                                       compare=quality.COMPARE_FRAME_MATCH)
+    assert fm_bad.ok is False and fm_bad.code == "duration"
+
+
+# ============================================================ 时长口径 / 帧时间轴跨度（批次 5）
+def test_tail_pts_command_seeks_to_file_tail_and_reads_to_eof():
+    cmd = quality.build_tail_pts_command("a.mkv", 11.650)
+    assert "-count_packets" not in cmd
+    interval = cmd[cmd.index("-read_intervals") + 1]
+    assert interval == "6.650%"          # 只给起点 = 从末段读至文件尾
+    # 短片（≤ 回退秒数）直接全读：起点为 0 的区间 "0.000%" 在起始时间非 0 的
+    # MP4 上实测偶发返回空包列表（同一文件时好时坏），不做 0 起点 seek
+    short = quality.build_tail_pts_command("b.mp4", 2.0)
+    assert "-read_intervals" not in short
+    assert short[-1] == "b.mp4"
+
+
+def test_parse_pts_json_and_timeline_duration_from_last_pts():
+    text = json.dumps({"packets": [{"pts_time": "11.633000"},
+                                   {"pts_time": "11.583000"},
+                                   {"pts_time": None}]})
+    assert quality.parse_pts_json(text) == [11.583, 11.633]
+    assert quality.parse_pts_json("not json") == []
+    assert quality.parse_pts_json("") == []
+
+    # 实测素材：695 帧 60fps，原始首帧 0.030s / 末帧 11.630s（容器报 11.583s），
+    # 成片首帧 0.033s / 末帧 11.633s（容器报 11.650s）→ 帧时间轴跨度都是 11.617s
+    ref = _ref60(avg_frame_rate="695000/11583", r_frame_rate="60/1",
+                 start_time=0.03, duration=11.583)
+    dist = _spec(avg_frame_rate="60/1", r_frame_rate="60/1",
+                 start_time=0.033, duration=11.650)
+    ref_span = quality.timeline_duration_from_last_pts(ref, [11.63])
+    dist_span = quality.timeline_duration_from_last_pts(dist, [11.633])
+    assert ref_span == pytest.approx(11.6167, abs=1e-4)
+    assert dist_span == pytest.approx(11.6167, abs=1e-4)
+    assert abs(ref_span - dist_span) < 1e-3
+    # 读不到帧 / 帧率未知 → 0（退回容器时长，不猜）
+    assert quality.timeline_duration_from_last_pts(dist, []) == 0.0
+    unknown = _spec(avg_frame_rate="0/0", r_frame_rate="0/0")
+    assert quality.timeline_duration_from_last_pts(unknown, [11.6]) == 0.0
+
+
+def test_precheck_duration_uses_timeline_span_not_container_metadata():
+    """同一批 695 帧：MP4 报 11.583s、MKV 报 11.650s（容器口径不同）。
+    帧时间轴跨度两侧都是 11.617s → 放行并备注；跨度没测到时仍按容器时长拒绝。"""
+    ref = _ref60(avg_frame_rate="695000/11583", r_frame_rate="60/1",
+                 start_time=0.03, duration=11.583, frame_count=695)
+    dist = _ref60(avg_frame_rate="60/1", r_frame_rate="60/1",
+                  start_time=0.033, duration=11.650, frame_count=695,
+                  format_start_time=0.033)
+    before = quality.evaluate_precheck(ref, dist, [], [], probe=None,
+                                       require_probe=False, skip_timeline=True)
+    assert before.ok is False and before.code == "duration"
+
+    ref.timeline_duration = 11.616667
+    dist.timeline_duration = 11.616667
+    after = quality.evaluate_precheck(ref, dist, [], [], probe=None,
+                                      require_probe=False, skip_timeline=True)
+    assert after.ok is True, after.reasons
+    dur = next(c for c in after.checks if c.name == "duration")
+    assert dur.ok and "帧时间轴跨度" in dur.detail
+    assert any("容器报告时长不同" in n and "帧时间轴" in n for n in after.notes)
+
+    # 帧时间轴真的对不上（成片短了 3 帧）仍拒绝
+    dist.timeline_duration = 11.616667 - 3 / 60
+    bad = quality.evaluate_precheck(ref, dist, [], [], probe=None,
+                                    require_probe=False, skip_timeline=True)
+    assert bad.ok is False and bad.code == "duration"
+
+
+def test_pipeline_tail_probe_only_when_duration_is_the_only_failure(tmp_path):
+    from compressor.quality_result import CheckItem, PrecheckResult
+
+    pipe = quality.QualityPipeline("d.mkv", "r.mp4", tmp_path)
+
+    def _pre(*fails):
+        checks = [CheckItem("L1", "resolution", "分辨率一致", True)]
+        checks += [CheckItem("L1", n, n, False) for n in fails]
+        return PrecheckResult(ok=False, code=(fails[0] if fails else ""),
+                              checks=checks)
+
+    assert pipe._needs_tail_probe(_pre("duration")) is True
+    assert pipe._needs_tail_probe(_pre("duration", "fps")) is False
+    assert pipe._needs_tail_probe(_pre("fps")) is False
+    # 帧率对齐评价不走末段复测
+    pipe.compare = quality.COMPARE_FRAME_MATCH
+    assert pipe._needs_tail_probe(_pre("duration")) is False
+
+
+@pytest.fixture(scope="module")
+def mkv_container_clips(tmp_path_factory):
+    """同一批帧、不同容器时长口径：MP4 样本和 3.000s，MKV 的 DURATION 3.050s。"""
+    if not _ffmpeg_ok():
+        pytest.skip("未找到 ffmpeg")
+    if not quality.libvmaf_available():
+        pytest.skip("本机 ffmpeg 未编译 libvmaf")
+    d = tmp_path_factory.mktemp("quality_container_dur")
+    base = d / "base.mp4"
+    ref = d / "ref.mp4"
+    dist = d / "dist.mkv"
+    _gen(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=3",
+          "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"], base)
+    # 首帧起点 0.05s：MP4 的 stream.duration 仍是样本和 3.000s，
+    # 转成 MKV 后 DURATION 标签 = 末帧 pts + 末帧时长 = 3.050s
+    _gen(["-itsoffset", "0.05", "-i", str(base), "-c", "copy"], ref)
+    _gen(["-copyts", "-i", str(ref), "-c", "copy"], dist)
+    return {"ref": str(ref), "dist": str(dist)}
+
+
+def test_end_to_end_tolerates_mkv_container_duration_convention(
+        mkv_container_clips, tmp_path):
+    ref_spec = quality.quick_spec(mkv_container_clips["ref"])
+    dist_spec = quality.quick_spec(mkv_container_clips["dist"])
+    # 前提：两侧容器报告的时长确实差出容差（否则这条测试没在测东西）
+    assert dist_spec.duration - ref_spec.duration == pytest.approx(0.05, abs=1e-3)
+    before = quality.evaluate_precheck(ref_spec, dist_spec, [], [], probe=None,
+                                       require_probe=False, skip_timeline=True)
+    assert before.ok is False and before.code == "duration"
+
+    result = quality.analyze(mkv_container_clips["dist"], mkv_container_clips["ref"],
+                             tmp_path)
+    assert result.ok is True, (result.precheck.reasons
+                               if result.precheck else result.notes)
+    assert result.mode == quality.COMPARE_STRICT
+    assert result.vmaf is not None and result.ssim is not None
+    checks = {c.name: c for c in result.precheck.checks}
+    assert checks["duration"].ok and "帧时间轴跨度" in checks["duration"].detail
+    assert any("容器报告时长不同" in w for w in result.warnings)
 
 
 @pytest.fixture(scope="module")
@@ -1060,21 +1332,27 @@ def fm_clips(tmp_path_factory):
     d = tmp_path_factory.mktemp("quality_fm")
     ref60 = d / "ref60.mp4"
     dist30 = d / "dist30.mp4"
-    offset = d / "dist30_offset.mp4"
+    shift1 = d / "dist30_shift1.mp4"
+    offset2 = d / "dist30_offset2.mp4"
     dist24 = d / "dist24.mp4"
     _gen(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=3",
           "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"], ref60)
     _gen(["-i", str(ref60), "-vf", "fps=30", "-c:v", "libx264", "-crf", "32",
           "-pix_fmt", "yuv420p"], dist30)
-    # 内容错位一个源帧，但时间戳仍落在成片网格上：时间戳配对查不出来，
-    # 只有邻帧三方向比对能拦住
+    # 时间戳落在成片网格上，但内容固定对应参考的后一源帧（ref[2j+1]）：
+    # 时间戳配对查不出来，靠内容探针识别出 +1 偏移并据此校准抽帧相位
     _gen(["-i", str(ref60),
-          "-vf", "select='eq(mod(n,2),1)',setpts=N/(30*TB)", "-r", "30",
-          "-c:v", "libx264", "-crf", "32", "-pix_fmt", "yuv420p"], offset)
+          "-vf", "trim=start_frame=1,setpts=PTS-STARTPTS,fps=30",
+          "-c:v", "libx264", "-crf", "32", "-pix_fmt", "yuv420p"], shift1)
+    # 内容对应参考的后二源帧（ref[2j+2]）：错开不止 1 个源帧，必须拒绝
+    _gen(["-i", str(ref60),
+          "-vf", "trim=start_frame=2,setpts=PTS-STARTPTS,fps=30",
+          "-c:v", "libx264", "-crf", "32", "-pix_fmt", "yuv420p"], offset2)
     _gen(["-i", str(ref60), "-vf", "fps=24", "-c:v", "libx264", "-crf", "32",
           "-pix_fmt", "yuv420p"], dist24)
     return {"ref60": str(ref60), "dist30": str(dist30),
-            "dist30_offset": str(offset), "dist24": str(dist24)}
+            "dist30_shift1": str(shift1), "dist30_offset2": str(offset2),
+            "dist24": str(dist24)}
 
 
 def test_end_to_end_frame_match_60_to_30(fm_clips, tmp_path):
@@ -1098,13 +1376,83 @@ def test_end_to_end_strict_still_rejects_fps_mismatch(fm_clips, tmp_path):
     assert result.vmaf is None
 
 
-def test_end_to_end_frame_match_rejects_content_offset(fm_clips, tmp_path):
-    result = quality.analyze(fm_clips["dist30_offset"], fm_clips["ref60"],
+def test_end_to_end_frame_match_recalibrates_content_phase(fm_clips, tmp_path):
+    """成片固定取参考后一源帧（ref[2j+1]）：内容探针判 +1 并换相位，正常出分。"""
+    result = quality.analyze(fm_clips["dist30_shift1"], fm_clips["ref60"],
+                             tmp_path, compare=quality.COMPARE_FRAME_MATCH)
+    assert result.ok is True, result.precheck.reasons if result.precheck else ""
+    fa = result.fps_align
+    assert fa["content_offset"] == 1 and fa["ts_phase"] == 0 and fa["phase"] == 1
+    probe = result.precheck.probe
+    assert probe is not None and probe.verdict == "pass"
+    assert probe.content_offset == 1
+    assert probe.neighbor_next and probe.neighbor_prev2
+    # 抽帧相位按内容对齐后，SSIM 应接近「按帧序一一配对」的水平而不是错一帧的低分
+    assert result.ssim.frames == 90
+    assert result.ssim.mean_all > 0.90
+    text = quality.render_report(result)
+    assert "内容相位" in text and "偏移 +1 源帧" in text
+
+
+def test_end_to_end_frame_match_rejects_two_frame_content_offset(fm_clips,
+                                                                 tmp_path):
+    """成片内容错开 2 个源帧（ref[2j+2]）：内容探针拒绝，不出分。"""
+    result = quality.analyze(fm_clips["dist30_offset2"], fm_clips["ref60"],
                              tmp_path, compare=quality.COMPARE_FRAME_MATCH)
     assert result.ok is False
     assert result.precheck.code == "probe"
-    assert any("错位一个源帧" in r for r in result.precheck.reasons)
+    assert any("没有稳定的逐帧对应关系" in r for r in result.precheck.reasons)
     assert result.vmaf is None
+
+
+def test_report_plain_summary_frame_match():
+    from compressor.quality_result import PrecheckResult, SsimSummary
+
+    result = QualityResult(
+        ok=True, compare=quality.COMPARE_FRAME_MATCH,
+        in_size=int(7.46 * 1024 * 1024), out_size=int(4.12 * 1024 * 1024),
+        saved_ratio=44.71, in_bitrate=5386000, out_bitrate=2973000,
+        vmaf=VmafSummary(model="m", n_subsample=5, frames_scored=70,
+                         mean=92.92, harmonic_mean=92.86, p5=89.44,
+                         minimum=88.86, psnr_y_mean=36.56),
+        ssim=SsimSummary(frames=348, mean_all=0.9658),
+        low_intervals=[
+            {"start_s": 1.83, "end_s": 1.83, "frames": 1, "min": 89.44, "mean": 89.44},
+            {"start_s": 10.0, "end_s": 10.33, "frames": 2, "min": 88.86, "mean": 89.14},
+        ],
+        low_stats={"median": 92.73, "margin": 3.0, "threshold": 89.73,
+                   "total_frames": 70, "low_frames": 5, "ranges": 2,
+                   "abs_low_frames": 0, "abs_threshold": 80.0},
+        fps_align={"ref_fps": 60.002, "dist_fps": 30.0, "k": 2, "phase": 1},
+        precheck=PrecheckResult(ok=True),
+        sampling={"mode": "full"},
+    )
+    text = quality.render_report(result)
+    assert text.index("【先看这里】") < text.index("详细数据与测量口径")
+    assert text.index("详细数据与测量口径") < text.index("文件信息")
+    summary = text.split("详细数据与测量口径", 1)[0]
+    assert "44.71%" in summary and "92.92" in summary and "88.86" in summary
+    assert "60 → 30 fps" in summary
+    assert "不包含降帧率的损失" in summary
+    assert "评分帧里没有低于 80 分的画面" in summary
+    assert "不是合格线" in summary
+
+
+def test_report_plain_summary_rejected():
+    from compressor.quality_result import CheckItem, PrecheckResult
+
+    result = QualityResult(
+        ok=False, in_size=10 * 1024 * 1024, out_size=5 * 1024 * 1024,
+        saved_ratio=50.0,
+        precheck=PrecheckResult(
+            ok=False, code="fps", reasons=["帧率不同：原始 60，成片 30"],
+            checks=[CheckItem("L1", "fps", "帧率一致", False, "60 vs 30")]),
+    )
+    text = quality.render_report(result)
+    summary = text.split("详细数据与测量口径", 1)[0]
+    assert "为什么没有分数" in summary
+    assert "帧率不同：原始 60，成片 30" in summary
+    assert "未给出画质分数" in text
 
 
 def test_end_to_end_frame_match_rejects_reverse_and_non_integer(fm_clips,

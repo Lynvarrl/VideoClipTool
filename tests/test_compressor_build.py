@@ -58,7 +58,21 @@ class TestCommandBuilder:
 
     def test_fps_applied(self):
         cmd = CommandBuilder.build(cfg(fps_mode="30"), "in.mp4", "out.mp4")
-        assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "30"
+        # 帧率用 fps 滤镜改，不用输出端 -r（-r 按时间戳重采样会让内容错位）
+        assert cmd[cmd.index("-vf") + 1] == "fps=30"
+        assert "-r" not in cmd
+
+    def test_fps_filter_combined_with_scale(self):
+        cmd = CommandBuilder.build(cfg(resolution_mode="720p", fps_mode="custom",
+                                       fps_custom="29.97"),
+                                   "in.mp4", "out.mp4")
+        assert cmd[cmd.index("-vf") + 1] == (
+            "scale=-2:720:flags=lanczos,fps=29.97")
+        assert "-r" not in cmd
+
+    def test_fps_filter_not_added_when_keep(self):
+        cmd = CommandBuilder.build(cfg(), "in.mp4", "out.mp4")
+        assert "-vf" not in cmd and "-r" not in cmd
 
     def test_extra_args_go_before_output(self):
         cmd = CommandBuilder.build(cfg(extra_args="-movflags +faststart"),

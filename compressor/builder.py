@@ -123,12 +123,20 @@ class CommandBuilder:
 
             cmd += list(d.fixed_args) if d else []
 
+            vf_parts: list[str] = []
             vf = scale_filter(cfg)
             if vf:
-                cmd += ["-vf", vf]
+                vf_parts.append(vf)
             if cfg.fps_mode != "keep":
-                fps = cfg.fps_custom if cfg.fps_mode == "custom" else cfg.fps_mode
-                cmd += ["-r", str(fps)]
+                fps = (cfg.fps_custom if cfg.fps_mode == "custom"
+                       else cfg.fps_mode).strip()
+                # 帧率用 fps 滤镜改，不用输出端 -r：-r 是按时间戳重采样，
+                # 成片帧内容与时间网格错位（实测 60→30 时滞后 2~5 个源帧），
+                # 画质对比的帧率对齐评价会拒绝出分；fps 滤镜按帧序取帧，
+                # 首帧非 0 时固定取网格后一源帧，相位恒定可被内容探针校准
+                vf_parts.append(f"fps={fps}")
+            if vf_parts:
+                cmd += ["-vf", ",".join(vf_parts)]
 
         # ---------- 音频 ----------
         if cfg.audio_codec == "none":

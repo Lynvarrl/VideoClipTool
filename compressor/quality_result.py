@@ -44,6 +44,14 @@ class VideoSpec:
     frame_count: int = 0          # nb_read_packets（不解码，代价低）
     is_vfr: bool = False
     is_hdr: bool = False
+    # 容器级起始时间（ffprobe format.start_time）。ffmpeg 命令行读入文件时会整体
+    # 减去它，所以「首帧在滤镜时间轴上的位置」= start_time − format_start_time。
+    format_start_time: float = 0.0
+    # 由逐帧 pts 实测的「帧时间轴跨度」（首帧起点 → 末帧显示结束）。0 表示未测，
+    # 此时时长判定退回容器时长字段。容器时长口径因容器而异（MP4 的 stts 样本和
+    # 不含合成时间空档，MKV 的 DURATION 计入末帧时长并按毫秒取整），同一批帧
+    # 两边能差出好几帧；只有逐帧 pts 才是同一把尺子。
+    timeline_duration: float = 0.0
 
     @property
     def fps(self) -> float:
@@ -77,8 +85,11 @@ class ProbeResult:
       failed       探针未取得有效分数
 
     帧率对齐评价（参考抽帧到成片帧率）不用「参考自身错位基线」，
-    改用三方向比对：成片同一帧分别对参考的「同时间 / 前一源帧 / 后一源帧」，
-    结果记在 ``neighbor_prev`` / ``neighbor_next`` 里。
+    改用五方向比对：成片同一帧分别对参考的「同时间网格 / 前一 / 后一 /
+    前二 / 后二源帧」，结果记在 ``probe_scores``（偏移 0）、
+    ``neighbor_prev``（-1）/ ``neighbor_next``（+1）/ ``neighbor_prev2``（-2）/
+    ``neighbor_next2``（+2）里；``content_offset`` 是判定通过时成片帧实际
+    对应的源帧偏移（-1 / 0 / +1）。
     """
 
     times: list[float] = field(default_factory=list)
@@ -86,9 +97,12 @@ class ProbeResult:
     baseline_scores: list[float] = field(default_factory=list)
     verdict: str = "failed"
     detail: str = ""
-    # 帧率对齐评价专用：成片同一帧对参考「前一 / 后一源帧」的 SSIM
+    # 帧率对齐评价专用：成片同一帧对参考相邻源帧的 SSIM
     neighbor_prev: list[float] = field(default_factory=list)
     neighbor_next: list[float] = field(default_factory=list)
+    neighbor_prev2: list[float] = field(default_factory=list)
+    neighbor_next2: list[float] = field(default_factory=list)
+    content_offset: int | None = None
 
 
 @dataclass

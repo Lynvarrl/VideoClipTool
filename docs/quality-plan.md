@@ -856,5 +856,112 @@ select='eq(mod(round((t+START)*REF_FPS),K),PHASE)'
 9. 批次 1 / 2 的限制继续有效（只支持 SDR、固定模型、不做 MS-SSIM / 多方案对比 / 曲线、
    分析目录不自动清理等）。
 
+## 22. 批次 4：真实 60→30 成片（MKV / mp4）修复
+
+真实素材（`webcast_mate/2026-02-02-22-26-10_拼接.mp4`，1440x1080 60fps HEVC，695 帧，
+视频流首帧 0.030s；及由它压出的 7 个成片）暴露并修复了以下问题：
+
+### 22.1 根因
+
+1. **MKV 时长读成 0**：Matroska 的视频流没有 `stream.duration`，旧规格命令又没请求
+   `stream_tags.DURATION` / `format.duration` → `parse_probe_output` 得 0.000s → L1「时长一致」拒绝。
+2. **L1 容差过紧**：
+   * 严格模式帧率按 1e-6 绝对相等判，`695 帧 / 11.583s = 60.0017fps` 与 60fps 只差 0.003% 也被拒；
+     60fps 成片尾部多 2 帧（时长差 33.7ms > 半个帧间隔 8.3ms）同样被拒。
+   * 帧率对齐模式时长容差只有半个成片帧（16.7ms），而同一批帧在 mkv 里读出 11.633s、
+     mp4 里 11.600s、原片 11.583s（容器时长口径不同），17ms 就被拒。
+3. **成片内容相对时间网格偏移 1 个源帧**：ffmpeg `-vf fps=30` 在源首帧非 0（0.03s）时
+   固定取网格**后一**源帧，成片第 j 帧内容 = 参考第 2j+1 帧。时间戳配对只能确定时间网格相位，
+   评分时相位 0 的抽帧配到的全是错一帧的参考帧（实测 SSIM 0.889 / VMAF 68，
+   按内容相位配对后 0.974 / 96）。
+4. **评分/探针没有归一时间基**：抽帧后参考帧与成片网格差半个到一个源帧，且 mkv（1/1000）、
+   mp4（1/15360）、原片（1/16000）时间基各不相同，framesync 会按时间戳错配/丢帧。
+5. **邻帧探针两侧共用同一个 `t`**：ffmpeg CLI 读入文件时会减去 `format.start_time`，
+   无音轨 mkv 与有音轨 mp4 的起始偏移不同，同一个 t 在两侧会落到错开一帧的位置
+   （实测 mkv 上整体误判 +1）。
+6. **压缩端 `-r 30`**：输出端 `-r` 按时间戳重采样，成片 350 帧且内容滞后约 2.3 个成片帧
+   （约 2j−4.6），时间轴也对不上，不可能通过任何内容对齐检验。
+
+### 22.2 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `build_spec_command` / `build_probe_spec_command` | 增 `stream_tags=DURATION`、`format=start_time,duration` |
+| `parse_probe_output` | 时长回退链 `stream.duration` → 流标签 DURATION（`HH:MM:SS.f`）→ `format.duration`；`start_time` 缺失回退 `format.start_time`；`VideoSpec.format_start_time` |
+| `evaluate_precheck` | 严格模式：fps 相对容差 `FPS_SAME_TOLERANCE=5e-4`；duration 容差 = max(半帧, L2 允许未配对帧数 × 帧间隔)。帧率对齐：duration 容差 = max(半帧, 2 个成片帧)，start_time 容差 = max(两侧半帧) |
+| `pair_graph` | 抽帧时两侧 `settb=AVTB,setpts=PTS-STARTPTS`，按帧序配对 |
+| `build_probe_calib_command` + `calibration_frame` | 校准步：`-ss` 取成片落点帧（framecrc stdout、`-enc_time_base 1/1000000`、`-an`），j = round((seek + pts − first_offset) × dist.fps)，`first_offset = max(0, start_time − format_start_time)` |
+| `build_neighbor_probe_command` / `neighbor_ref_seek` | 参考侧显式 seek：`start_time + (k×j+offset)/fps − 0.5/fps`，offset ∈ {−2,−1,0,+1,+2} |
+| `judge_probe_neighbors` | 五方向比对（`NEIGHBOR_OFFSETS`）：最优 ∈ {−1,0,+1} 且比次优高 ≥ 0.005 且 ≥60% 探针点唯一最好 → pass 并记 `content_offset`；最优为 ±2 或方向摇摆 → suspect（「没有稳定的逐帧对应关系」）；缺分 → failed；静态 → inconclusive |
+| `QualityPipeline._after_probes` → `_apply_content_phase` | pass 且 `content_offset≠0`：`phase = (ts_phase + offset) mod k`，写回计划与 runlog，后续评分/窗口续跑校验都用内容相位 |
+| `ProbeResult` | 增 `neighbor_prev2` / `neighbor_next2` / `content_offset` |
+| `compressor/builder.py` | `-r <fps>` → 与缩放滤镜合并为 `-vf …,fps=<fps>`：fps 滤镜按帧序取帧，成片 348 帧、相位恒定（+1） |
+| `render_report` / warnings | 有 `content_offset≠0` 时注明「内容相位 偏移 +1 源帧」 |
+
+### 22.3 验收（真实素材）
+
+| 成片 | 模式 | 结果 |
+| --- | --- | --- |
+| `…_1440x1080_30fps_CRF38.mp4` | 帧率对齐（自动） | VMAF 95.97 / SSIM 0.9737（348 帧），探针 5/5 判 +1，相位 0→1 |
+| `…_1440x1080_30fps_CRF42.mp4` | 帧率对齐 | VMAF 94.07 / SSIM 0.9687 |
+| `…_1440x1080_30fps_CRF48.mp4` | 帧率对齐 | VMAF 90.16 / SSIM 0.9597 |
+| `…_1440x1080_60fps_CRF38 / CRF42_D60 / CRF48.mp4` | 严格 | VMAF 94.32 / 92.94 / 90.01；SSIM 0.9782 / 0.9745 / 0.9670（697 帧） |
+| 新 builder 压出的 mkv / mp4（libsvtav1 crf38 30fps acopy） | 帧率对齐（自动） | VMAF 95.97 / SSIM 0.9737（与 30fps CRF38 mp4 一致），GUI Worker 路径同样通过 |
+| 旧 `-r 30` 压出的 mkv（350 帧、11.666s、起点 0） | 帧率对齐 | 仍在 L1 被拒（时长 83ms > 66.7ms、起点 30ms）：该文件本身时间轴/内容都错位，需用新命令重压 |
+
+### 22.4 已知限制（批次 4 之后）
+
+1. 内容偏移只接受 ±1 源帧；±2 及以上或各探针点方向不一致按「没有稳定的逐帧对应关系」拒绝。
+2. 旧版压缩端（`-r`）产出的降帧率成片不会被放行，需用新版 `fps` 滤镜重压。
+3. 批次 3 的限制 1~4、6、8、9 继续有效；限制 7 部分解除——已在真实 60→30 成片
+   （11.6s 录屏拼接素材）上验证，长视频窗口抽样下尚未实测。
+
+## 23. 批次 5：严格模式 MP4 → MKV 被「时长一致」误拒（容器时长口径）
+
+真实素材：`webcast_mate/2026-02-02-22-26-10_拼接.mp4`（HEVC，1440x1080 60fps，
+695 帧）与由它压出的 `…_libsvtav1_crf44_acopy.mkv`（AV1，同样 695 帧、同样
+逐帧时间戳）。严格模式下 L1「时长一致」未通过：原始 11.583s vs 成片 11.650s
+（差 67ms > 容差 50ms），不出分。
+
+### 23.1 根因：容器时长字段不是同一把尺子
+
+实测两侧逐帧 PTS 一一对应（695 对，MKV 按毫秒取整整体 +3~4ms），末帧前都有
+同一处 0.05s 空档（拼接素材遗留，两侧一致）。差异只来自容器怎么记「时长」：
+
+* **MP4** `stream.duration` = `stts` 样本时长求和 = 695 × 1/60 = 11.583s，
+  **不含**合成时间（ctts）空档；
+* **MKV** 流标签 `DURATION` = 末帧 PTS + 末帧时长 = 11.633 + 0.0167 = 11.650s，
+  含空档，且 mk 时间基 1/1000 把 0.030 的起点取整成 0.033。
+
+同一批帧，两个数一个偏低、一个偏高，直接相减必然误判。**帧时间轴跨度**
+（首帧起点 → 末帧显示结束，由逐帧 pts 实测）两侧都是 **11.617s**。
+
+### 23.2 改动
+
+| 位置 | 改动 |
+| --- | --- |
+| `VideoSpec` | 增 `timeline_duration: float = 0.0`（帧时间轴跨度，0 = 未测，退回容器时长） |
+| `build_tail_pts_command` | 末段 pts 读取：`-read_intervals "{duration-5}%"` 只给起点（读至文件尾）；**时长 ≤ 5s 直接全读**（起点为 0 的 `"0.000%"` 区间在起始时间非 0 的 MP4 上实测偶发返回空包列表，短片全读既便宜又稳定） |
+| `parse_pts_json` / `timeline_duration_from_last_pts` | 解析末段 pts、跨度 = 末帧 pts + 一帧时长 − `start_time`（只取 `pts[-1]`，末段读取的 `pts[0]` 是文件中段关键帧） |
+| `evaluate_precheck` | 两侧都有 `timeline_duration` 时「时长一致」改用帧时间轴跨度判定（详情同时列出容器报告值）；容器报告值差 > 容差时写备注说明口径；跨度为 0 时行为不变 |
+| `QualityPipeline` | `_after_specs` 拆出 `_after_l1`；L1 只有 `duration` 一项未过且非帧率对齐评价时，先读末段 pts 复测（`_needs_tail_probe` / `_append_tail_probe` / `_on_tail`），复测仍不过才拒绝；成片/原始的尾帧缺失、多帧、起点异常照旧被拒（跨度判定含 `start_time` 与末帧 pts） |
+| `tests/test_quality.py` | 新增 5 条（命令、解析/跨度、判定口径、末段复测条件、端到端 MP4→MKV 容器口径夹具），共 105 条 |
+
+### 23.3 验收（真实素材）
+
+`…_libsvtav1_crf44_acopy.mkv` vs `…_拼接.mp4`，严格模式：**出分** VMAF 平均 92.01 /
+SSIM 0.9721（695 帧全量）；预检明细「时长一致：通过（原始 11.617s（容器报告 11.583s），
+成片 11.617s（容器报告 11.650s）（帧时间轴跨度，容差 0.0500s）」；备注写明容器
+时长口径不同、以帧时间轴为准。
+
+### 23.4 已知限制（批次 5 之后）
+
+1. 只有「仅 `duration` 一项失败」才触发末段复测：若同时还有帧率 / 起始时间等硬项
+   失败，仍按原样立即拒绝。
+2. 帧率对齐评价（`COMPARE_FRAME_MATCH`）不走末段复测，沿用原 2 个成片帧容差。
+3. 帧时间轴跨度只在时长超出 L1 容差时才测（正常通过路径不增加任何进程开销）。
+4. 容器报告时长的口径差异仅说明「为什么不能直接相减」：若成片实际多出 / 少掉
+   末尾帧，跨度会如实反映并拒绝。
+
 
 
