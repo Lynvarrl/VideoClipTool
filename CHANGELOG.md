@@ -4,6 +4,23 @@
 
 ## [未发布]
 
+## [0.5.6] - 2026-12-23
+
+### 新增（Added）
+
+- **压缩页「任务状态」区新增比特率显示**：编码过程中实时显示 ffmpeg 当前输出比特率
+  （读取 `-progress` 的 `bitrate` 字段，格式化为 `4.00 Mbps` / `850 kbps`；
+  尚未出数或为 `N/A` 时显示 `—`），单文件完成后改为显示本次成品的平均比特率
+  （输出大小 ÷ 时长，与 ffmpeg 进度的总码率口径一致）。解析与格式化集中在
+  `compressor/util.py`（`parse_bitrate` / `fmt_bitrate`），兼容 `kbits/s`、`Mbits/s`、
+  `bits/s` 等单位写法。
+
+### 测试（Tests）
+
+- `tests/test_compressor_finalize.py` 新增 `TestBitrateMetric` 11 项（全量 328 → 339）：
+  比特率解析（`kbits/s`、`Mbits/s`、`bits/s`、`N/A`、空值）、格式化、状态区初始占位、
+  进度回调刷新（含切回 `N/A` 时显示 `—`）、完成时显示平均比特率。
+
 ## [0.5.5] - 2026-12-23
 
 ### 修复（Fixed）

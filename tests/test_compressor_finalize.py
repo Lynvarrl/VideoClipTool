@@ -400,6 +400,54 @@ class TestPageFinishPaths:
         assert "界面异常" in page.txt_log.toPlainText()
 
 
+class TestBitrateMetric:
+    """任务状态区的当前比特率显示。"""
+
+    @pytest.mark.parametrize("raw,expect", [
+        ("4000kbits/s", 4000.0),
+        (" 850.5kbits/s", 850.5),
+        ("1.5Mbits/s", 1500.0),
+        ("800bits/s", 0.8),
+        ("N/A", 0.0),
+        ("", 0.0),
+        (None, 0.0),
+    ])
+    def test_parse_bitrate(self, raw, expect):
+        from compressor.util import parse_bitrate
+
+        assert parse_bitrate(raw) == pytest.approx(expect)
+
+    def test_fmt_bitrate(self):
+        from compressor.util import fmt_bitrate
+
+        assert fmt_bitrate(4000.0) == "4.00 Mbps"
+        assert fmt_bitrate(850.0) == "850 kbps"
+        assert fmt_bitrate(0.0) == "—"
+        assert fmt_bitrate(-1.0) == "—"
+
+    def test_status_box_has_bitrate_cell(self, page):
+        assert page.metric_widgets["bitrate"][1].text() == "比特率：—"
+
+    def test_progress_updates_bitrate(self, page):
+        page.on_progress(_progress_info(10.0))
+        assert page.metric_widgets["bitrate"][1].text() == "比特率：4.00 Mbps"
+        info = _progress_info(12.0)
+        info["bitrate"] = "1.5Mbits/s"
+        page.on_progress(info)
+        assert page.metric_widgets["bitrate"][1].text() == "比特率：1.50 Mbps"
+        info["bitrate"] = "N/A"
+        page.on_progress(info)
+        assert page.metric_widgets["bitrate"][1].text() == "比特率：—"
+
+    def test_finished_shows_final_average_bitrate(self, page):
+        from compressor.media import MediaInfo
+
+        page.media = MediaInfo(duration=100.0, size=10000)
+        page.on_progress(_progress_info(50.0))
+        page.on_finished_ok(16_000_000)  # 16 MB / 100 s ≈ 1.28 Mbps
+        assert page.metric_widgets["bitrate"][1].text() == "比特率：1.28 Mbps"
+
+
 class TestRunLog:
     def test_runlog_writes_and_rotates(self, qapp, monkeypatch):
         from compressor import runlog
