@@ -56,7 +56,9 @@ class TranscodeWorker(QObject):
     """用 QProcess 跑 ffmpeg，解析 -progress 机器可读输出。"""
     progress = Signal(dict)
     log = Signal(str)
-    finished_ok = Signal(int)
+    # 文件字节数可能超过 2 GiB（int32 上限 2147483647）；Signal(int) 会按
+    # C int 截断成负数（如 10.04 GiB 变成 -2104179445），用 object 传完整 Python int。
+    finished_ok = Signal(object)
     failed = Signal(str)
     cancelled = Signal()
 
