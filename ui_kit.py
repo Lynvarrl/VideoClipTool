@@ -9,15 +9,19 @@ from __future__ import annotations
 import os
 from string import Template
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
-from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF
+from PySide6.QtCore import QEvent, QObject, QPointF, QSize, Qt, Signal
+from PySide6.QtGui import QFont, QFontDatabase, QFontMetricsF, QWheelEvent
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
+    QAbstractScrollArea,
+    QAbstractSpinBox,
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSlider,
     QSplitter,
     QToolButton,
     QVBoxLayout,
@@ -504,6 +508,109 @@ class PolicySplitter(QSplitter):
         if len(current) == 2 and abs(current[0] - first) <= 1:
             return
         self.setSizes([first, second])
+
+
+class WheelScrollFilter(QObject):
+    """应用级滚轮分流：普通滚轮滚动外层滚动区，不误改指针下的选择控件。
+
+    覆盖下拉框（QComboBox）、数字/时间输入框（QAbstractSpinBox，含 QSpinBox /
+    QDoubleSpinBox / QTimeEdit）与滑块（QSlider）。这些控件默认会接受滚轮改值，
+    鼠标在页面上滚动时一旦停在它们上面就会意外改参数。
+
+    约定：
+    * 普通滚轮：把原始滚轮事件转发给最近的可滚动外层 ``QAbstractScrollArea``
+      视口（直接改 scrollbar value 也能动，但会丢失触控板惯性/单步像素等细节，
+      所以重发原事件），控件值保持不变；不在滚动区内时直接吞掉，避免误改。
+    * Ctrl + 滚轮：不拦截，保留控件自身微调（想专门滚轮改值时有出口）。
+    * 下拉列表已展开：不拦截列表/弹窗上的滚轮，仍可正常滚动候选列表。
+    """
+
+    _CONTROL_TYPES = (QComboBox, QAbstractSpinBox, QSlider)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() != QEvent.Type.Wheel:
+            return False
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return False
+        target = self._control_for(obj)
+        if target is None:
+            return False
+        if isinstance(target, QComboBox) and target.view().isVisible():
+            return False
+
+        delta = event.angleDelta()
+        if delta.x() == 0 and delta.y() == 0 and not event.pixelDelta().isNull():
+            delta = event.pixelDelta()  # 触控板高精度滚动有时只给 pixelDelta
+        area = self._scroll_area_for(target, delta)
+        if area is not None:
+            self._forward_to_viewport(area, event)
+        # 无外层滚动区时也吞掉滚轮，宁可不动也不让参数乱跳
+        event.accept()
+        return True
+
+    @classmethod
+    def _control_for(cls, obj) -> QWidget | None:
+        """兼容可编辑下拉框/数字框内部 QLineEdit 接收事件的情况。"""
+        if not isinstance(obj, QWidget):
+            return None
+        if isinstance(obj, cls._CONTROL_TYPES):
+            return obj
+        parent = obj.parentWidget()
+        if isinstance(parent, cls._CONTROL_TYPES):
+            return parent
+        return None
+
+    @staticmethod
+    def _bar_can_scroll(bar, delta: int) -> bool:
+        if bar.minimum() == bar.maximum():
+            return False
+        if delta < 0:
+            return bar.value() < bar.maximum()
+        if delta > 0:
+            return bar.value() > bar.minimum()
+        return False
+
+    @classmethod
+    def _scroll_area_for(cls, widget: QWidget, delta):
+        """从控件向外找能响应本次滚动的滚动区（内层到边界时可继续交给外层）。"""
+        fallback = None
+        p = widget.parentWidget()
+        while p is not None:
+            if isinstance(p, QAbstractScrollArea):
+                if cls._bar_can_scroll(p.verticalScrollBar(), delta.y()) or \
+                        cls._bar_can_scroll(p.horizontalScrollBar(), delta.x()):
+                    return p
+                if fallback is None:
+                    fallback = p
+            p = p.parentWidget()
+        return fallback
+
+    @staticmethod
+    def _forward_to_viewport(area: QAbstractScrollArea, event) -> None:
+        viewport = area.viewport()
+        global_pos = event.globalPosition()
+        local_pos = QPointF(viewport.mapFromGlobal(global_pos.toPoint()))
+        forward = QWheelEvent(
+            local_pos, global_pos,
+            event.pixelDelta(), event.angleDelta(),
+            event.buttons(), event.modifiers(), event.phase(),
+            event.inverted(), event.source(),
+        )
+        QApplication.sendEvent(viewport, forward)
+
+
+def install_wheel_scroll_filter(app=None) -> WheelScrollFilter | None:
+    """在 QApplication 上幂等安装滚轮分流器（重复调用返回同一实例）。"""
+    app = app or QApplication.instance()
+    if app is None:
+        return None
+    existing = getattr(app, "_wheel_scroll_filter", None)
+    if existing is not None:
+        return existing
+    filt = WheelScrollFilter(app)
+    app.installEventFilter(filt)
+    setattr(app, "_wheel_scroll_filter", filt)
+    return filt
 
 
 class ShiftWatcher(QObject):
