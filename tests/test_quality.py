@@ -909,3 +909,251 @@ def test_panel_full_mode_requires_confirmation(qt_app, clips, tmp_path,
         assert "未确认" in panel.lbl_state.text()
     finally:
         panel.shutdown()
+
+
+# ============================================================ 帧率对齐评价（批次 3）
+def _ref60() -> VideoSpec:
+    return _spec(avg_frame_rate="60/1", r_frame_rate="60/1", duration=3.0,
+                 frame_count=180)
+
+
+def _dist30() -> VideoSpec:
+    return _spec(avg_frame_rate="30/1", r_frame_rate="30/1", duration=3.0,
+                 frame_count=90)
+
+
+def test_plan_frame_match_only_accepts_integer_higher_fps():
+    assert quality.plan_frame_match(quality.COMPARE_STRICT,
+                                    _ref60(), _dist30()) is None
+
+    ok = quality.plan_frame_match(quality.COMPARE_FRAME_MATCH,
+                                  _ref60(), _dist30())
+    assert ok["ok"] is True and ok["needed"] is True and ok["k"] == 2
+
+    same = quality.plan_frame_match(quality.COMPARE_FRAME_MATCH,
+                                    _dist30(), _dist30())
+    assert same["ok"] is True and same["needed"] is False
+
+    reverse = quality.plan_frame_match(quality.COMPARE_FRAME_MATCH,
+                                       _dist30(), _ref60())
+    assert reverse["ok"] is False and "插帧" in reverse["detail"]
+
+    non_integer = quality.plan_frame_match(
+        quality.COMPARE_FRAME_MATCH, _ref60(),
+        _spec(avg_frame_rate="24/1", r_frame_rate="24/1"))
+    assert non_integer["ok"] is False and "整数倍" in non_integer["detail"]
+
+
+def test_decimate_filter_is_time_anchored_not_frame_index():
+    plan = quality.plan_frame_match(quality.COMPARE_FRAME_MATCH,
+                                    _ref60(), _dist30())
+    vf = quality.decimate_filter(plan, 1.0, 0)
+    assert "round((t+1.000000)*60.000000)" in vf     # 绝对时间锚定
+    assert vf.endswith(",2),0)'")
+    assert "mod(n," not in vf                         # 不用帧序号
+    # 窗口与全片用同一条规则，只是锚点不同
+    assert quality.decimate_filter(plan, 0.0, 0) != vf
+
+
+def test_pair_graph_decimates_reference_branch_only():
+    plan = quality.plan_frame_match(quality.COMPARE_FRAME_MATCH,
+                                    _ref60(), _dist30())
+    vf = quality.decimate_filter(plan, 0.0, 0)
+    graph = quality.pair_graph("libvmaf=x", None, vf)
+    assert graph == f"[1:v]{vf}[d1];[0:v][d1]libvmaf=x"
+
+
+def test_frame_match_command_locks_inputs_and_adds_passthrough():
+    plan = quality.plan_frame_match(quality.COMPARE_FRAME_MATCH,
+                                    _ref60(), _dist30())
+    cmd = quality.build_vmaf_command("d.mp4", "r.mp4", decim=plan)
+    inputs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
+    assert inputs == ["d.mp4", "r.mp4"]               # 失真在前，顺序不变
+    lavfi = cmd[cmd.index("-lavfi") + 1]
+    assert "select=" in lavfi and lavfi.index("[1:v]") < lavfi.index("libvmaf")
+    assert cmd[cmd.index("-fps_mode") + 1] == "passthrough"
+
+
+def test_parse_framecrc_pts_uses_timebase_and_sorts():
+    text = ("#tb 0: 1/60\n"
+            "0,          2,          2,        1,    86400, 0x7e185d4f\n"
+            "0,          0,          0,        1,    86400, 0x11111111\n"
+            "0,          4,          4,        1,    86400, 0x22222222\n")
+    pts = quality.parse_framecrc_pts(text)
+    assert pts == [0.0, pytest.approx(2 / 60), pytest.approx(4 / 60)]
+    assert quality.parse_framecrc_pts("0, 0, 0, 1, 1, 0x0") == []
+
+
+def test_pair_decimated_tolerance_must_be_half_source_interval():
+    dist = [i / 30.0 for i in range(10)]
+    ref = list(dist)                                   # 抽帧后落在成片网格上
+    assert quality.pair_decimated(ref, dist, 0.5 / 60.0)["ok"] is True
+
+    wrong = [t + 1 / 60.0 for t in dist]               # 相位错一档：偏一个源帧
+    assert quality.pair_decimated(wrong, dist, 0.5 / 60.0)["ok"] is False
+    # 容差若误取「半个成片帧间隔」，错误相位会被放过
+    assert quality.pair_decimated(wrong, dist, 0.5 / 30.0 + 1e-9)["ok"] is True
+
+
+def test_precheck_frame_match_l1_rules():
+    ref, dist = _ref60(), _dist30()
+    pre = quality.evaluate_precheck(ref, dist, [], [], probe=_pass_probe(),
+                                    skip_timeline=True,
+                                    compare=quality.COMPARE_FRAME_MATCH)
+    assert pre.ok is True and pre.mode == quality.COMPARE_FRAME_MATCH
+    assert any("帧率对齐评价" in n for n in pre.notes)
+
+    strict = quality.evaluate_precheck(ref, dist, [], [], probe=_pass_probe(),
+                                       skip_timeline=True)
+    assert strict.ok is False and strict.code == "fps"
+    assert any("帧率对齐评价" in r for r in strict.reasons)
+
+    bad_res = quality.evaluate_precheck(
+        _spec(avg_frame_rate="60/1", r_frame_rate="60/1"),
+        _spec(avg_frame_rate="30/1", r_frame_rate="30/1", width=320, height=180),
+        [], [], probe=_pass_probe(), skip_timeline=True,
+        compare=quality.COMPARE_FRAME_MATCH)
+    assert bad_res.ok is False and bad_res.code == "resolution"
+
+
+def test_judge_probe_neighbors_verdicts():
+    times = [0.1, 0.3, 0.5, 0.7, 0.9]
+    aligned = [0.967, 0.968, 0.964, 0.969, 0.966]
+    prev = [0.935] * 5
+    nxt = [0.939] * 5
+    assert quality.judge_probe_neighbors(times, aligned, prev, nxt).verdict == "pass"
+
+    # 成片内容相对时间戳错位一个源帧：对齐方向反而不是最好
+    offset = quality.judge_probe_neighbors(times, [0.942] * 5, [0.926] * 5,
+                                           [0.966] * 5)
+    assert offset.verdict == "suspect"
+    assert "错位一个源帧" in offset.detail
+
+    static = quality.judge_probe_neighbors(times, [0.99] * 5, [0.99] * 5,
+                                           [0.99] * 5)
+    assert static.verdict == "inconclusive"
+
+    short = quality.judge_probe_neighbors(times, aligned[:2], prev, nxt)
+    assert short.verdict == "failed"
+
+
+def test_neighbor_probe_command_uses_midpoint_seeks():
+    cmd = quality.build_neighbor_probe_command("d.mp4", "r.mp4", 1.5, -1,
+                                               30.0, 60.0, "n.log")
+    seeks = [float(cmd[i + 1]) for i, a in enumerate(cmd) if a == "-ss"]
+    assert seeks[0] == pytest.approx(1.5 - 0.5 / 30.0, abs=1e-5)
+    assert seeks[1] == pytest.approx(1.5 - 1.5 / 60.0, abs=1e-5)
+    inputs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
+    assert inputs == ["d.mp4", "r.mp4"]
+    lavfi = cmd[cmd.index("-lavfi") + 1]
+    assert lavfi.count("setpts=PTS-STARTPTS") == 2
+    assert "select=" not in lavfi                       # 邻帧探针不抽帧
+    assert "-fps_mode" not in cmd
+
+
+@pytest.fixture(scope="module")
+def fm_clips(tmp_path_factory):
+    if not _ffmpeg_ok():
+        pytest.skip("未找到 ffmpeg")
+    if not quality.libvmaf_available():
+        pytest.skip("本机 ffmpeg 未编译 libvmaf")
+    d = tmp_path_factory.mktemp("quality_fm")
+    ref60 = d / "ref60.mp4"
+    dist30 = d / "dist30.mp4"
+    offset = d / "dist30_offset.mp4"
+    dist24 = d / "dist24.mp4"
+    _gen(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=3",
+          "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"], ref60)
+    _gen(["-i", str(ref60), "-vf", "fps=30", "-c:v", "libx264", "-crf", "32",
+          "-pix_fmt", "yuv420p"], dist30)
+    # 内容错位一个源帧，但时间戳仍落在成片网格上：时间戳配对查不出来，
+    # 只有邻帧三方向比对能拦住
+    _gen(["-i", str(ref60),
+          "-vf", "select='eq(mod(n,2),1)',setpts=N/(30*TB)", "-r", "30",
+          "-c:v", "libx264", "-crf", "32", "-pix_fmt", "yuv420p"], offset)
+    _gen(["-i", str(ref60), "-vf", "fps=24", "-c:v", "libx264", "-crf", "32",
+          "-pix_fmt", "yuv420p"], dist24)
+    return {"ref60": str(ref60), "dist30": str(dist30),
+            "dist30_offset": str(offset), "dist24": str(dist24)}
+
+
+def test_end_to_end_frame_match_60_to_30(fm_clips, tmp_path):
+    result = quality.analyze(fm_clips["dist30"], fm_clips["ref60"], tmp_path,
+                             compare=quality.COMPARE_FRAME_MATCH)
+    assert result.ok is True
+    assert result.compare == quality.COMPARE_FRAME_MATCH
+    assert result.fps_align["k"] == 2 and result.fps_align["phase"] == 0
+    assert result.vmaf.frames_scored == -(-90 // 5)   # 成片 90 帧，每 5 帧取 1
+    assert result.ssim.frames == 90
+    text = quality.render_report(result)
+    assert "帧率对齐" in text and "不含降帧率本身的损失" in text
+    assert "不可与严格模式" in text
+
+
+def test_end_to_end_strict_still_rejects_fps_mismatch(fm_clips, tmp_path):
+    result = quality.analyze(fm_clips["dist30"], fm_clips["ref60"], tmp_path)
+    assert result.ok is False
+    assert result.precheck.code == "fps"
+    assert any("帧率对齐评价" in r for r in result.precheck.reasons)
+    assert result.vmaf is None
+
+
+def test_end_to_end_frame_match_rejects_content_offset(fm_clips, tmp_path):
+    result = quality.analyze(fm_clips["dist30_offset"], fm_clips["ref60"],
+                             tmp_path, compare=quality.COMPARE_FRAME_MATCH)
+    assert result.ok is False
+    assert result.precheck.code == "probe"
+    assert any("错位一个源帧" in r for r in result.precheck.reasons)
+    assert result.vmaf is None
+
+
+def test_end_to_end_frame_match_rejects_reverse_and_non_integer(fm_clips,
+                                                                tmp_path):
+    reverse = quality.analyze(fm_clips["ref60"], fm_clips["dist30"],
+                              tmp_path / "rev",
+                              compare=quality.COMPARE_FRAME_MATCH)
+    assert reverse.ok is False and reverse.precheck.code == "fps"
+
+    non_integer = quality.analyze(fm_clips["dist24"], fm_clips["ref60"],
+                                  tmp_path / "ni",
+                                  compare=quality.COMPARE_FRAME_MATCH)
+    assert non_integer.ok is False and non_integer.precheck.code == "fps"
+
+
+def test_panel_fps_hint_text(qt_app):
+    from compressor import quality_panel as qp
+
+    panel = qp.QualityPanel()
+    try:
+        base = {"fps_hint": {"mismatch": True, "supported": True,
+                             "ref_fps": 60.0, "dist_fps": 30.0, "k": 2}}
+        assert "帧率对齐评价" in panel._fps_hint_text(base)
+        panel.cmb_compare.setCurrentIndex(
+            panel.cmb_compare.findData(quality.COMPARE_FRAME_MATCH))
+        assert "抽帧" in panel._fps_hint_text(base)
+        unsupported = {"fps_hint": {"mismatch": True, "supported": False,
+                                    "ref_fps": 60.0, "dist_fps": 24.0, "k": 1}}
+        assert "拒绝出分" in panel._fps_hint_text(unsupported)
+        assert panel._fps_hint_text({"fps_hint": {"mismatch": False}}) == ""
+    finally:
+        panel.shutdown()
+
+
+def test_panel_auto_analyze_switches_to_frame_match(qt_app, fm_clips, tmp_path,
+                                                    monkeypatch, no_modal):
+    from compressor import quality_panel as qp
+
+    monkeypatch.setattr(qp, "data_dir", lambda: tmp_path)
+    panel = qp.QualityPanel()
+    try:
+        panel.cmb_mode.setCurrentIndex(2)          # 全量（3 秒素材）
+        panel.chk_auto.setChecked(True)
+        assert panel._compare_key() == quality.COMPARE_STRICT
+        assert panel.auto_analyze(fm_clips["ref60"],
+                                  fm_clips["dist30"]) is True
+        assert panel._compare_key() == quality.COMPARE_FRAME_MATCH
+        assert _wait_until(lambda: not panel.is_running()) is True
+        text = panel.txt_report.toPlainText()
+        assert "帧率对齐" in text and "VMAF" in text
+    finally:
+        panel.shutdown()

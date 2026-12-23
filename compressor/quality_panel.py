@@ -28,7 +28,9 @@ _VIDEO_FILTER = ("视频文件 (*.mp4 *.mkv *.mov *.avi *.flv *.webm *.ts *.wmv 
                  "*.m4v *.mpg);;所有文件 (*.*)")
 
 _HINT = ("压缩完成后可单独运行；严格模式下两侧分辨率、像素格式、帧率与时间轴"
-         "必须一致。不满足比较条件时不给分，只说明原因。")
+         "必须一致。不满足比较条件时不给分，只说明原因。"
+         "原片帧率是成片整数倍且更高（如 60→30）时可改用「帧率对齐评价」，"
+         "自动分析会自动切换并在报告里标注。")
 
 _MODE_ITEMS = [("自动（长视频自动抽样）", "auto"),
                ("抽样（只评若干窗口）", "sampled"),
@@ -56,7 +58,7 @@ class _PreviewJob(QRunnable):
 
 
 class QualityPanel(QGroupBox):
-    """画质分析（严格模式 + 长视频窗口抽样）。"""
+    """画质分析（严格 / 缩放 / 帧率对齐 + 长视频窗口抽样）。"""
 
     def __init__(self, parent=None):
         super().__init__("画质分析（与原视频对比）", parent)
@@ -141,7 +143,9 @@ class QualityPanel(QGroupBox):
             self.cmb_compare.addItem(quality.COMPARE_LABELS[key], key)
         self.cmb_compare.setToolTip(
             "严格模式要求两侧分辨率一致；分辨率不同时可改用缩放评价，"
-            "但分数不可与严格模式混用")
+            "但分数不可与严格模式混用。\n"
+            "帧率对齐评价：原片帧率是成片整数倍且更高时，把参考按绝对时间"
+            "抽帧到成片帧率再比较；分数只反映编码损失，不含降帧率本身的损失")
         self.cmb_compare.currentIndexChanged.connect(self._on_params_changed)
         g.addWidget(self.cmb_compare, 3, 1, 1, 2)
 
@@ -284,15 +288,30 @@ class QualityPanel(QGroupBox):
             return
         est = qs.fmt_duration(preview["estimate_s"])
         if preview["sampled"]:
-            self.lbl_estimate.setText(
-                f"预计耗时：约 {est}（{preview['reason']}；"
-                f"抽 {preview['windows']} 个窗口 × "
-                f"{preview['window_dur']:.0f} 秒，覆盖 "
-                f"{preview['coverage'] * 100:.1f}% 时长）")
+            text = (f"预计耗时：约 {est}（{preview['reason']}；"
+                    f"抽 {preview['windows']} 个窗口 × "
+                    f"{preview['window_dur']:.0f} 秒，覆盖 "
+                    f"{preview['coverage'] * 100:.1f}% 时长）")
         else:
-            self.lbl_estimate.setText(
-                f"预计耗时：约 {est}（{preview['reason']}；"
-                f"全片 {preview['duration'] / 60:.1f} 分钟逐帧评分）")
+            text = (f"预计耗时：约 {est}（{preview['reason']}；"
+                    f"全片 {preview['duration'] / 60:.1f} 分钟逐帧评分）")
+        self.lbl_estimate.setText(text + self._fps_hint_text(preview))
+
+    def _fps_hint_text(self, preview: dict) -> str:
+        """帧率不一致时在预估里给出提示（只提示，不改用户选的模式）。"""
+        hint = preview.get("fps_hint") or {}
+        if not hint.get("mismatch"):
+            return ""
+        ref_fps = float(hint.get("ref_fps") or 0.0)
+        dist_fps = float(hint.get("dist_fps") or 0.0)
+        pair = f"{ref_fps:g}→{dist_fps:g} fps"
+        if not hint.get("supported"):
+            return f"\n帧率不同（{pair}）：当前评价模式会拒绝出分。"
+        if self._compare_key() == quality.COMPARE_FRAME_MATCH:
+            return (f"\n帧率对齐评价：参考按绝对时间抽帧到 {dist_fps:g} fps"
+                    f"（原始 {ref_fps:g} fps，整数倍 {hint.get('k')}）后再比较。")
+        return (f"\n检测到原片帧率是成片的整数倍（{pair}）："
+                f"可改用「帧率对齐评价」，否则严格模式会拒绝出分。")
 
     # -------------------------------------------------- 任务
     def is_running(self) -> bool:
@@ -382,8 +401,38 @@ class QualityPanel(QGroupBox):
         self.ed_ref.setText(str(ref))
         self.ed_dist.setText(str(dist))
         self._preview = None
+        self._auto_pick_compare(ref, dist)
         self._start(resume=False)
         return True
+
+    def _auto_pick_compare(self, ref: str, dist: str) -> None:
+        """自动分析专用：原片帧率是成片整数倍且更高时，自动改用帧率对齐评价。
+
+        * 只在当前是「严格模式」时自动改；用户已手动选了缩放评价等模式时不替他改；
+        * 手动点「开始分析」不会走这里，严格模式仍照常拒绝出分；
+        * 只读两个文件的容器头，不解码。
+        """
+        if self._compare_key() != quality.COMPARE_STRICT:
+            return
+        try:
+            ref_spec = quality.quick_spec(ref)
+            dist_spec = quality.quick_spec(dist)
+            if ref_spec is None or dist_spec is None:
+                return
+            fm = quality.plan_frame_match(quality.COMPARE_FRAME_MATCH,
+                                          ref_spec, dist_spec)
+        except Exception as e:  # noqa: BLE001
+            runlog.log("quality", f"自动分析：帧率检测失败（{e}）")
+            return
+        if not (fm and fm.get("ok") and fm.get("needed")):
+            return
+        idx = self.cmb_compare.findData(quality.COMPARE_FRAME_MATCH)
+        if idx < 0:
+            return
+        self.cmb_compare.setCurrentIndex(idx)
+        runlog.log("quality",
+                   f"自动分析：检测到 {ref_spec.fps:g}→{dist_spec.fps:g} fps，"
+                   f"已自动改用帧率对齐评价")
 
     def _persist_report(self, result) -> list[str]:
         """把报告落盘：分析目录写 report.txt / report.json，可选另存到成片旁。"""

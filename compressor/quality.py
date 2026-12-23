@@ -42,18 +42,24 @@ DEFAULT_MODEL = "version=vmaf_v0.6.1"
 DEFAULT_N_SUBSAMPLE = 5
 WORST_FRAME_COUNT = 5
 
-# 评价模式（分辨率不同怎么办）
+# 评价模式（分辨率不同怎么办 / 帧率不同怎么办）
 COMPARE_STRICT = "strict"
 COMPARE_FINAL_VIEW = "final_view"
 COMPARE_SAME_RES = "same_res"
-COMPARE_MODES = (COMPARE_STRICT, COMPARE_FINAL_VIEW, COMPARE_SAME_RES)
+COMPARE_FRAME_MATCH = "frame_match"
+COMPARE_MODES = (COMPARE_STRICT, COMPARE_FINAL_VIEW, COMPARE_SAME_RES,
+                 COMPARE_FRAME_MATCH)
 COMPARE_LABELS = {
     COMPARE_STRICT: "严格模式（同分辨率）",
     COMPARE_FINAL_VIEW: "最终观看质量（成片上采样到原始分辨率）",
     COMPARE_SAME_RES: "同分辨率编码质量（原始下采样到成片分辨率）",
+    COMPARE_FRAME_MATCH: "帧率对齐评价（参考抽帧到成片帧率）",
 }
 SCALE_FLAGS = "bicubic"
 ASPECT_TOLERANCE = 0.01     # 宽高比差异超过 1% 视为不可比（拉伸会引入无意义损失）
+
+# 帧率对齐评价：只支持「原片帧率是成片的整数倍且更高」的抽帧
+FPS_RATIO_TOLERANCE = 0.02  # 整数倍判定容差（2%）
 
 # 低分区间聚合
 LOW_MARGIN = 3.0            # 低于本片中位数这么多分才算「相对偏低」
@@ -64,6 +70,9 @@ LOW_RANGE_MAX = 10          # 报告最多列出的区间数
 PROBE_FRACTIONS = (0.1, 0.3, 0.5, 0.7, 0.9)
 PROBE_MARGIN = 0.02        # 探针中位数 − 错位基线中位数 的最小可接受差
 STATIC_LEVEL = 0.98        # 两者都 ≥ 该值 → 画面过于静态，无法验证对齐
+# 帧率对齐评价的邻帧探针：成片同一帧对「参考前一/后一源帧」
+NEIGHBOR_MARGIN = 0.005    # 对齐方向中位数 − 邻帧方向中位数 的最小可接受差
+NEIGHBOR_BEST_RATIO = 0.6  # 至少这个比例的探针点上「对齐方向」要最好
 
 # L2 时间轴配对
 PAIR_RATIO_LIMIT = 0.005   # 允许的未配对比例（0.5%）
@@ -190,17 +199,87 @@ def plan_scale(compare: str, ref: VideoSpec, dist: VideoSpec) -> dict | None:
             "to": f"{dist.width}×{dist.height}"}
 
 
-def pair_graph(main: str, scale: dict | None = None) -> str:
-    """拼 `[0:v][1:v]<main>` 滤镜图；需要缩放时先缩放对应一侧。
+def plan_frame_match(compare: str, ref: VideoSpec, dist: VideoSpec) -> dict | None:
+    """帧率对齐评价的抽帧方案；非该模式返回 None。
+
+    只支持「原片帧率是成片的整数倍且更高」：把参考按**绝对时间**抽帧到成片帧率
+    后再比较，这样测的是编码损失，不含降帧率本身的损失。
+
+    * 非整数倍（60→24、30→24）属于真正的重采样，帧对应关系不确定 → 拒绝；
+    * 反向（成片帧率更高，例如插帧到 60）无法给原片造帧 → 拒绝；
+    * 两侧帧率一致时无需抽帧（`needed=False`）。
+    """
+    if compare != COMPARE_FRAME_MATCH:
+        return None
+    rf, df = ref.fps, dist.fps
+    plan = {"ref_fps": rf, "dist_fps": df, "k": 1, "phase": 0,
+            "needed": False, "ok": True, "detail": ""}
+    if rf <= 0 or df <= 0:
+        plan.update(ok=False, detail=(
+            f"无法读取帧率（原始 {ref.avg_frame_rate or '未知'}，"
+            f"成片 {dist.avg_frame_rate or '未知'}）"))
+        return plan
+    if abs(rf - df) <= 1e-6:
+        plan["detail"] = f"两侧帧率一致（{ref.avg_frame_rate or rf}），无需抽帧"
+        return plan
+    if rf < df:
+        plan.update(ok=False, detail=(
+            f"成片帧率 {df:.3f} 高于原始 {rf:.3f}：插帧无法还原原始画面，拒绝出分"))
+        return plan
+    ratio = rf / df
+    k = int(round(ratio))
+    if k < 2 or abs(ratio - k) > FPS_RATIO_TOLERANCE * k:
+        plan.update(ok=False, detail=(
+            f"原始 {rf:.3f} fps 不是成片 {df:.3f} fps 的整数倍（比值 {ratio:.3f}）："
+            f"属于重采样，帧对应关系不确定，拒绝出分"))
+        return plan
+    plan.update(needed=True, k=k, detail=(
+        f"原始 {rf:.3f} fps → 成片 {df:.3f} fps（整数倍 {k}）："
+        f"参考按绝对时间抽帧到成片帧率后再比较"))
+    return plan
+
+
+def decimate_filter(plan: dict, start: float, phase: int) -> str:
+    """时间锚定的抽帧滤镜：只保留「绝对时间落在成片帧率网格、相位为 phase」的参考帧。
+
+    `t` 是 seek 之后的**相对**时间戳（实测 ffmpeg 精确减去了 `-ss` 的值），
+    因此加回 `start` 才是文件内绝对时间。用绝对时间而不是帧序号 `n` 锚定，
+    是为了窗口（带 seek）与全片（不带 seek）能用同一条规则，且源有丢帧缺口时
+    仍然对齐成片的时间网格。相位错了会整体偏移一个源帧间隔，由逐帧配对验证拦下。
+    """
+    return (f"select='eq(mod(round((t+{max(0.0, float(start)):.6f})"
+            f"*{float(plan['ref_fps']):.6f}),{int(plan['k'])}),{int(phase)})'")
+
+
+def _decim_vf(decim: dict | None, start: float) -> str:
+    """把抽帧方案转成当前命令要用的滤镜串（无方案时为空串）。"""
+    if not decim:
+        return ""
+    return decimate_filter(decim, start, int(decim.get("phase", 0)))
+
+
+def pair_graph(main: str, scale: dict | None = None, decim: str = "") -> str:
+    """拼 `[0:v][1:v]<main>` 滤镜图；需要时先缩放 / 抽帧对应一侧。
 
     顺序锁死不变：输入 0 = 失真（成片），输入 1 = 参考（原始）。
     """
-    if not scale:
+    if not scale and not decim:
         return f"[0:v][1:v]{main}"
-    w, h, flags = scale["width"], scale["height"], scale["flags"]
-    if scale["side"] == "dist":
-        return f"[0:v]scale={w}:{h}:flags={flags}[s0];[s0][1:v]{main}"
-    return f"[1:v]scale={w}:{h}:flags={flags}[s1];[0:v][s1]{main}"
+    parts: list[str] = []
+    dist_label, ref_label = "0:v", "1:v"
+    if scale and scale["side"] == "dist":
+        w, h, flags = scale["width"], scale["height"], scale["flags"]
+        parts.append(f"[0:v]scale={w}:{h}:flags={flags}[s0]")
+        dist_label = "s0"
+    if decim:
+        parts.append(f"[1:v]{decim}[d1]")
+        ref_label = "d1"
+    if scale and scale["side"] == "ref":
+        w, h, flags = scale["width"], scale["height"], scale["flags"]
+        parts.append(f"[{ref_label}]scale={w}:{h}:flags={flags}[s1]")
+        ref_label = "s1"
+    parts.append(f"[{dist_label}][{ref_label}]{main}")
+    return ";".join(parts)
 
 
 # ---------------------------------------------------------------- 命令构建
@@ -241,7 +320,8 @@ def build_vmaf_command(dist: str, ref: str, log_name: str = "vmaf.json",
                        n_subsample: int = DEFAULT_N_SUBSAMPLE,
                        model: str = DEFAULT_MODEL,
                        with_progress: bool = False,
-                       scale: dict | None = None) -> list[str]:
+                       scale: dict | None = None,
+                       decim: dict | None = None) -> list[str]:
     """全片 VMAF + PSNR 一次跑完。
 
     顺序锁死：第一个输入是失真（成片），第二个是参考（原始）。
@@ -254,7 +334,10 @@ def build_vmaf_command(dist: str, ref: str, log_name: str = "vmaf.json",
     if with_progress:
         cmd += ["-progress", "pipe:1"]
     cmd += ["-i", str(dist), "-i", str(ref),
-            "-lavfi", pair_graph(main, scale), "-f", "null", "-"]
+            "-lavfi", pair_graph(main, scale, _decim_vf(decim, 0.0))]
+    if decim:
+        cmd += ["-fps_mode", "passthrough"]   # 抽帧后禁止输出端补帧/丢帧
+    cmd += ["-f", "null", "-"]
     return cmd
 
 
@@ -263,7 +346,8 @@ def build_window_vmaf_command(dist: str, ref: str, start: float, dur: float,
                               n_subsample: int = DEFAULT_N_SUBSAMPLE,
                               model: str = DEFAULT_MODEL,
                               with_progress: bool = False,
-                              scale: dict | None = None) -> list[str]:
+                              scale: dict | None = None,
+                              decim: dict | None = None) -> list[str]:
     """窗口 VMAF：两侧 accurate seek 到同一时间点，只评 `dur` 秒。"""
     log_name = _check_log_name(log_name)
     main = (f"libvmaf=log_fmt=json:log_path={log_name}"
@@ -274,29 +358,37 @@ def build_window_vmaf_command(dist: str, ref: str, start: float, dur: float,
         cmd += ["-progress", "pipe:1"]
     cmd += ["-ss", f"{max(0.0, float(start)):.3f}", "-i", str(dist),
             "-ss", f"{max(0.0, float(start)):.3f}", "-i", str(ref),
-            "-lavfi", pair_graph(main, scale),
-            "-t", f"{max(0.0, float(dur)):.3f}", "-f", "null", "-"]
+            "-lavfi", pair_graph(main, scale, _decim_vf(decim, start)),
+            "-t", f"{max(0.0, float(dur)):.3f}"]
+    if decim:
+        cmd += ["-fps_mode", "passthrough"]
+    cmd += ["-f", "null", "-"]
     return cmd
 
 
 def build_ssim_command(dist: str, ref: str, log_name: str = "ssim.log",
                        with_progress: bool = False,
-                       scale: dict | None = None) -> list[str]:
+                       scale: dict | None = None,
+                       decim: dict | None = None) -> list[str]:
     """SSIM 全量（成本约为 VMAF 的 1/9，不抽样）。"""
     log_name = _check_log_name(log_name)
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
     if with_progress:
         cmd += ["-progress", "pipe:1"]
     cmd += ["-i", str(dist), "-i", str(ref),
-            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale),
-            "-f", "null", "-"]
+            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale,
+                                 _decim_vf(decim, 0.0))]
+    if decim:
+        cmd += ["-fps_mode", "passthrough"]
+    cmd += ["-f", "null", "-"]
     return cmd
 
 
 def build_window_ssim_command(dist: str, ref: str, start: float, dur: float,
                               log_name: str,
                               with_progress: bool = False,
-                              scale: dict | None = None) -> list[str]:
+                              scale: dict | None = None,
+                              decim: dict | None = None) -> list[str]:
     """窗口 SSIM（全量逐帧，不抽样）。"""
     log_name = _check_log_name(log_name)
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
@@ -304,35 +396,99 @@ def build_window_ssim_command(dist: str, ref: str, start: float, dur: float,
         cmd += ["-progress", "pipe:1"]
     cmd += ["-ss", f"{max(0.0, float(start)):.3f}", "-i", str(dist),
             "-ss", f"{max(0.0, float(start)):.3f}", "-i", str(ref),
-            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale),
-            "-t", f"{max(0.0, float(dur)):.3f}", "-f", "null", "-"]
+            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale,
+                                 _decim_vf(decim, start)),
+            "-t", f"{max(0.0, float(dur)):.3f}"]
+    if decim:
+        cmd += ["-fps_mode", "passthrough"]
+    cmd += ["-f", "null", "-"]
     return cmd
 
 
 def build_probe_command(dist: str, ref: str, t: float,
                         log_name: str,
-                        scale: dict | None = None) -> list[str]:
+                        scale: dict | None = None,
+                        decim: dict | None = None) -> list[str]:
     """L3 探针：两边 seek 到同一时间点，各取一帧算 SSIM。"""
     log_name = _check_log_name(log_name)
     ts = f"{max(0.0, float(t)):.4f}"
-    return [FFMPEG, "-hide_banner", "-nostats",
-            "-ss", ts, "-i", str(dist), "-ss", ts, "-i", str(ref),
-            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale),
-            "-frames:v", "1", "-f", "null", "-"]
+    cmd = [FFMPEG, "-hide_banner", "-nostats",
+           "-ss", ts, "-i", str(dist), "-ss", ts, "-i", str(ref),
+           "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale,
+                                _decim_vf(decim, t)),
+           "-frames:v", "1"]
+    if decim:
+        cmd += ["-fps_mode", "passthrough"]
+    cmd += ["-f", "null", "-"]
+    return cmd
 
 
-def build_baseline_command(ref: str, t: float, log_name: str) -> list[str]:
+def build_baseline_command(ref: str, t: float, log_name: str,
+                           decim: dict | None = None) -> list[str]:
     """L3 基线：参考自身「错位一帧」的 SSIM，作为该内容的错位参照。
 
     用单次 seek + split/trim 取相邻两帧，避免两次 seek 落在不同帧边界上。
+    帧率对齐评价下「相邻」指**抽帧后**的相邻帧（相隔 k 个源帧）。
     """
     log_name = _check_log_name(log_name)
     ts = f"{max(0.0, float(t)):.4f}"
-    lavfi = ("[0:v]split[a][b];[a]trim=end_frame=1[x];"
+    vf = _decim_vf(decim, t)
+    head, src = (f"[0:v]{vf}[d];", "[d]") if vf else ("", "[0:v]")
+    lavfi = (f"{head}{src}split[a][b];[a]trim=end_frame=1[x];"
              "[b]trim=start_frame=1:end_frame=2[y];"
              f"[x][y]ssim=stats_file={log_name}")
-    return [FFMPEG, "-hide_banner", "-nostats", "-ss", ts, "-i", str(ref),
+    cmd = [FFMPEG, "-hide_banner", "-nostats", "-ss", ts, "-i", str(ref),
+           "-lavfi", lavfi, "-frames:v", "1"]
+    if vf:
+        cmd += ["-fps_mode", "passthrough"]
+    cmd += ["-f", "null", "-"]
+    return cmd
+
+
+def build_neighbor_probe_command(dist: str, ref: str, t: float, offset: int,
+                                 dist_fps: float, ref_fps: float,
+                                 log_name: str) -> list[str]:
+    """L3 邻帧探针（帧率对齐评价专用）：成片在 t 的一帧 vs 参考在
+    t + offset × 源帧间隔 的一帧，offset 取 -1 / +1。
+
+    * 两侧都用**中点 seek**（目标帧时间 − 半个帧间隔）。直接 seek 到目标帧
+      时间会因为四舍五入把目标帧跳过（实测 1.5167 > 91/60 会落到下一帧）。
+    * 两侧各自 `setpts=PTS-STARTPTS`，强制 framesync 按帧序配对第一帧，
+      不受两侧 seek 后相对时间戳不一致的影响。
+    * 不加抽帧滤镜：要的就是参考的原始相邻源帧。
+    """
+    log_name = _check_log_name(log_name)
+    d_int = (1.0 / dist_fps) if dist_fps > 0 else 0.0
+    r_int = (1.0 / ref_fps) if ref_fps > 0 else 0.0
+    d_seek = max(0.0, float(t) - d_int / 2.0)
+    r_seek = max(0.0, float(t) + offset * r_int - r_int / 2.0)
+    lavfi = (f"[0:v]setpts=PTS-STARTPTS[d];[1:v]setpts=PTS-STARTPTS[r];"
+             f"[d][r]ssim=stats_file={log_name}")
+    return [FFMPEG, "-hide_banner", "-nostats",
+            "-ss", f"{d_seek:.6f}", "-i", str(dist),
+            "-ss", f"{r_seek:.6f}", "-i", str(ref),
             "-lavfi", lavfi, "-frames:v", "1", "-f", "null", "-"]
+
+
+def build_frame_pts_command(path: str, start: float = 0.0,
+                            dur: float | None = None,
+                            vf: str = "") -> list[str]:
+    """读取一侧在窗口内**实际输出**的逐帧时间戳（framecrc，写 stdout）。
+
+    与评分命令用同样的 `-ss` / `-t` / 抽帧滤镜，因此验证的就是评分时真正会被
+    配对的帧；两侧都走这条命令，时间戳同为「相对 seek 点」，配对不依赖任何
+    关于容器时间基或偏移的假设。
+    """
+    cmd = [FFMPEG, "-hide_banner", "-nostats"]
+    if float(start) > 0:
+        cmd += ["-ss", f"{max(0.0, float(start)):.3f}"]
+    cmd += ["-i", str(path)]
+    if vf:
+        cmd += ["-vf", vf]
+    if dur is not None:
+        cmd += ["-t", f"{max(0.0, float(dur)):.3f}"]
+    cmd += ["-fps_mode", "passthrough", "-an", "-f", "framecrc", "-"]
+    return cmd
 
 
 # ---------------------------------------------------------------- 解析
@@ -382,6 +538,40 @@ def parse_window_pts(text: str, start: float, dur: float,
                   for p in (data.get("packets") or [])
                   if p.get("pts_time") is not None)
     return [v for v in vals if lo <= v <= hi]
+
+
+def parse_framecrc_pts(text: str) -> list[float]:
+    """解析 `build_frame_pts_command` 的 framecrc 输出，返回按秒计的时间戳（升序）。
+
+    输出形如::
+
+        #tb 0: 1/60
+        0,          2,          2,        1,    86400, 0x7e185d4f
+
+    字段依次是 流序号 / dts / pts / duration / size / crc；时间基取 `#tb` 行。
+    读不到时间基时返回空列表（调用方按「无法验证」处理，不猜）。
+    """
+    tb_num = tb_den = 0
+    pts: list[float] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("#tb"):
+            m = re.match(r"#tb\s+\d+:\s*(-?\d+)/(-?\d+)", line)
+            if m:
+                tb_num, tb_den = int(m.group(1)), int(m.group(2))
+            continue
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            pts.append(int(parts[2]))
+        except ValueError:
+            continue
+    if not tb_num or not tb_den:
+        return []
+    return sorted(p * tb_num / tb_den for p in pts)
 
 
 def load_vmaf_frames(path: str) -> list[tuple[int, float]]:
@@ -533,6 +723,23 @@ def unmatched_limit(frames: int) -> int:
     return max(PAIR_ABS_LIMIT, int(frames * PAIR_RATIO_LIMIT))
 
 
+def pair_decimated(ref_pts: list[float], dist_pts: list[float], tol: float,
+                   allow_unmatched: bool = True) -> dict:
+    """抽帧后的逐帧配对判定（帧率对齐评价用）。
+
+    容差必须取**半个源帧间隔**：相位错一档时整体偏移正好一个源帧间隔，
+    若用「半个成片帧间隔」当容差，k=2 的错误相位会被放过。
+    """
+    frames = max(len(ref_pts), len(dist_pts))
+    pairing = match_timestamps(ref_pts, dist_pts, tol)
+    unmatched = pairing["only_ref"] + pairing["only_dist"]
+    limit = unmatched_limit(frames) if allow_unmatched else 0
+    ok = (bool(pairing["matched"]) and unmatched <= limit
+          and pairing["max_delta"] <= tol)
+    return {"ok": ok, "pairing": pairing, "limit": limit, "frames": frames,
+            "ref_frames": len(ref_pts), "dist_frames": len(dist_pts)}
+
+
 def gap_summary(pts: list[float], interval: float) -> dict:
     """统计丢帧缺口（间隔 > 1.5×帧间隔）。只用于备注，不参与判定。"""
     if len(pts) < 2 or interval <= 0:
@@ -574,6 +781,52 @@ def judge_probe(times: list[float], probe_scores: list[float],
         f"探针中位数 {p:.3f} 接近错位基线 {b:.3f}，疑似时间轴错位")
 
 
+def judge_probe_neighbors(times: list[float], aligned: list[float],
+                          prev: list[float], next_: list[float]) -> ProbeResult:
+    """帧率对齐评价的 L3：三方向内容比对（同样是**风险探测**）。
+
+    时间戳配对只能证明「抽帧后的参考帧落在成片时间网格上」，证明不了
+    「成片这一帧的内容就是那个时间点的参考帧」——把参考前一帧的内容
+    重新打上当前时间戳，时间戳照样对得上，但内容错位一个源帧。
+    所以要求：对齐方向的 SSIM 明显高于「前一 / 后一源帧」两个方向。
+
+    无法确认（画面过于静态）或疑似错位时都返回非 pass，由预检拒绝出分。
+    """
+    n = len(times)
+    res = ProbeResult(times=list(times), probe_scores=list(aligned),
+                      baseline_scores=[], verdict="failed", detail="",
+                      neighbor_prev=list(prev), neighbor_next=list(next_))
+    if (n == 0 or len(aligned) != n or len(prev) != n or len(next_) != n):
+        res.detail = "邻帧探针未取得有效分数"
+        return res
+
+    a = _median(aligned)
+    m = _median(prev)
+    x = _median(next_)
+    worst = max(m, x)
+    if a >= STATIC_LEVEL and worst >= STATIC_LEVEL:
+        res.verdict = "inconclusive"
+        res.detail = (f"画面过于静态（对齐 {a:.3f} / 邻帧 {worst:.3f}），"
+                      f"无法验证时间轴对齐")
+        return res
+
+    gaps = [al - max(p, q) for al, p, q in zip(aligned, prev, next_)]
+    best = sum(1 for g in gaps if g > 0) / n
+    med_gap = _median(gaps)
+    if med_gap >= NEIGHBOR_MARGIN and best >= NEIGHBOR_BEST_RATIO:
+        res.verdict = "pass"
+        res.detail = (f"对齐方向中位数 {a:.3f} 高于邻帧"
+                      f"（前一源帧 {m:.3f} / 后一源帧 {x:.3f}），"
+                      f"{best * 100:.0f}% 的探针点对齐方向最好")
+        return res
+    res.verdict = "suspect"
+    res.detail = (f"对齐方向中位数 {a:.3f} 未明显高于邻帧"
+                  f"（前一源帧 {m:.3f} / 后一源帧 {x:.3f}，差 {med_gap:+.3f}，"
+                  f"仅 {best * 100:.0f}% 的探针点对齐方向最好）："
+                  f"成片内容可能相对时间戳错位一个源帧")
+    return res
+
+
 # ---------------------------------------------------------------- 预检判定
 def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
                       ref_pts: list[float], dist_pts: list[float],
@@ -602,6 +855,9 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
 
     tol = _time_tolerance(ref)
     interval = _frame_interval(ref)
+    if compare == COMPARE_FRAME_MATCH:
+        # 帧率不同：时长/起始时间的容差放宽到两侧半个帧间隔的较大者
+        tol = max(tol, _time_tolerance(dist))
 
     # ---- L1 流级
     if not skip_l1:
@@ -611,6 +867,11 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
                 f"原始 {ref.width}×{ref.height}，成片 {dist.width}×{dist.height}"
                 + ("" if same_res else
                    "（可在「评价模式」里改用缩放评价）"))
+        elif compare == COMPARE_FRAME_MATCH:
+            add("L1", "resolution", "分辨率一致（帧率对齐评价）", same_res,
+                f"原始 {ref.width}×{ref.height}，成片 {dist.width}×{dist.height}"
+                + ("" if same_res else
+                   "；帧率对齐评价暂不支持同时缩放，请先统一分辨率"))
         else:
             ratio_ok = same_res or _aspect_ok(ref, dist)
             add("L1", "resolution", "分辨率（缩放评价）", ratio_ok,
@@ -624,10 +885,21 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
                     f"分数不可与严格模式的结果直接比较")
         add("L1", "pix_fmt", "像素格式一致", ref.pix_fmt == dist.pix_fmt,
             f"原始 {ref.pix_fmt or '未知'}，成片 {dist.pix_fmt or '未知'}")
-        add("L1", "fps", "帧率一致",
-            abs(parse_rate(ref.avg_frame_rate) - parse_rate(dist.avg_frame_rate))
-            <= 1e-6,
-            f"原始 {ref.avg_frame_rate or '未知'}，成片 {dist.avg_frame_rate or '未知'}")
+        if compare == COMPARE_FRAME_MATCH:
+            fm = plan_frame_match(compare, ref, dist) or {}
+            add("L1", "fps", "帧率可对齐", bool(fm.get("ok")),
+                str(fm.get("detail", "")))
+            if fm.get("ok") and fm.get("needed"):
+                notes.append(
+                    "本次为帧率对齐评价：参考先按绝对时间抽帧到成片帧率再比较")
+        else:
+            add("L1", "fps", "帧率一致",
+                abs(parse_rate(ref.avg_frame_rate)
+                    - parse_rate(dist.avg_frame_rate)) <= 1e-6,
+                f"原始 {ref.avg_frame_rate or '未知'}，成片 {dist.avg_frame_rate or '未知'}"
+                + ("" if abs(parse_rate(ref.avg_frame_rate)
+                             - parse_rate(dist.avg_frame_rate)) <= 1e-6 else
+                   "（原片帧率为成片整数倍且更高时，可改用帧率对齐评价）"))
         vfr_ok = not (ref.is_vfr or dist.is_vfr)
         add("L1", "vfr", "非可变帧率", vfr_ok,
             "" if vfr_ok else
@@ -763,6 +1035,10 @@ def plan_preview(dist_path: str, ref_path: str, *, mode: str = "auto",
         windows = [qs.WindowSpec(index=0, start_s=0.0, dur_s=ref.duration)]
     scored = sum(w.dur_s for w in windows)
     scale = plan_scale(compare, ref, dist)
+    fm = plan_frame_match(COMPARE_FRAME_MATCH, ref, dist) or {}
+    # 帧率对齐评价下参与评分的是**成片**帧（参考已抽帧），耗时按成片帧率估
+    est_fps = dist.fps if (compare == COMPARE_FRAME_MATCH and fm.get("needed")
+                           and dist.fps > 0) else ref.fps
     return {
         "ok": True,
         "sampled": sampled,
@@ -774,15 +1050,23 @@ def plan_preview(dist_path: str, ref_path: str, *, mode: str = "auto",
         "windows": len(windows),
         "window_dur": (windows[0].dur_s if windows else 0.0),
         "coverage": (scored / ref.duration if ref.duration else 0.0),
+        "fps_hint": {
+            "mismatch": bool(fm.get("needed")),
+            "supported": bool(fm.get("ok") and fm.get("needed")),
+            "ref_fps": ref.fps,
+            "dist_fps": dist.fps,
+            "k": int(fm.get("k", 1) or 1),
+            "detail": str(fm.get("detail", "")),
+        },
         "estimate_s": qs.estimate_seconds(
-            ref.duration, ref.width, ref.height, ref.fps,
+            ref.duration, ref.width, ref.height, est_fps,
             scored_seconds=(scored if sampled else None),
             n_subsample=n_subsample),
     }
 
 
 def run_probe(dist: str, ref: str, spec: VideoSpec,
-              workdir: str | Path) -> ProbeResult:
+              workdir: str | Path, decim: dict | None = None) -> ProbeResult:
     """跑完 L3 探针与基线，返回判定结果。"""
     workdir = Path(workdir)
     times = probe_times(spec)
@@ -790,17 +1074,51 @@ def run_probe(dist: str, ref: str, spec: VideoSpec,
     baseline_scores: list[float] = []
     for i, t in enumerate(times):
         pname, bname = f"probe_{i}.log", f"baseline_{i}.log"
-        code, _, _ = _run(build_probe_command(dist, ref, t, pname),
+        code, _, _ = _run(build_probe_command(dist, ref, t, pname,
+                                              decim=decim),
                           cwd=workdir, timeout=120)
         score = parse_probe_score(workdir / pname) if code == 0 else None
         if score is not None:
             probe_scores.append(score)
-        code, _, _ = _run(build_baseline_command(ref, t, bname),
+        code, _, _ = _run(build_baseline_command(ref, t, bname, decim=decim),
                           cwd=workdir, timeout=120)
         bscore = parse_probe_score(workdir / bname) if code == 0 else None
         if bscore is not None:
             baseline_scores.append(bscore)
     return judge_probe(times, probe_scores, baseline_scores)
+
+
+def run_probe_neighbors(dist: str, ref: str, ref_spec: VideoSpec,
+                        dist_fps: float, workdir: str | Path,
+                        decim: dict | None = None) -> ProbeResult:
+    """跑完帧率对齐评价的 L3（三方向邻帧探针），返回判定结果。"""
+    workdir = Path(workdir)
+    times = probe_times(ref_spec)
+    if dist_fps > 0:
+        # 对齐到成片帧率网格：否则可能取到参考里被抽掉的那一帧
+        times = [round(t * dist_fps) / dist_fps for t in times]
+    aligned: list[float] = []
+    prev: list[float] = []
+    next_: list[float] = []
+    for i, t in enumerate(times):
+        jobs = (
+            (f"probe_{i}.log", aligned,
+             build_probe_command(dist, ref, t, f"probe_{i}.log", decim=decim)),
+            (f"neighbor_prev_{i}.log", prev,
+             build_neighbor_probe_command(dist, ref, t, -1, dist_fps,
+                                          ref_spec.fps,
+                                          f"neighbor_prev_{i}.log")),
+            (f"neighbor_next_{i}.log", next_,
+             build_neighbor_probe_command(dist, ref, t, 1, dist_fps,
+                                          ref_spec.fps,
+                                          f"neighbor_next_{i}.log")),
+        )
+        for name, bucket, cmd in jobs:
+            code, _, _ = _run(cmd, cwd=workdir, timeout=120)
+            score = parse_probe_score(workdir / name) if code == 0 else None
+            if score is not None:
+                bucket.append(score)
+    return judge_probe_neighbors(times, aligned, prev, next_)
 
 
 def fill_sizes(result: QualityResult, dist_path: str, ref_path: str) -> None:
@@ -1025,6 +1343,13 @@ class QualityPipeline:
         self._full = False
         self._plan_inputs: list[dict] = []
         self._plan_ok = False
+        self._plan_data: dict = {}
+        # 帧率对齐评价：方案、选定相位、逐窗口时间戳
+        self._fm: dict | None = None
+        self._decim: dict | None = None
+        self._fm_tried: list[int] = []
+        self._fm_pts: dict[int, dict] = {}
+        self._fm_pos = 0
         self._t0 = time.time()
         self._build()
 
@@ -1092,6 +1417,14 @@ class QualityPipeline:
         except Exception:  # noqa: BLE001
             pass
 
+    def _score_fps(self) -> float:
+        """参与评分的帧率：帧率对齐评价下是**成片**帧率（参考已抽帧到该帧率）。"""
+        ref: VideoSpec | None = self._data.get("ref_spec")
+        dist: VideoSpec | None = self._data.get("dist_spec")
+        if self._decim and dist is not None and dist.fps > 0:
+            return dist.fps
+        return ref.fps if ref is not None else 0.0
+
     # -------------------------------------------------- L1 与计划
     def _on_spec(self, path: str, key: str, stdout: str) -> bool:
         spec, _pts = parse_probe_output(path, stdout)
@@ -1116,6 +1449,13 @@ class QualityPipeline:
         # 缩放评价：决定要缩放哪一侧、缩到多大（严格模式或分辨率一致时为 None）
         self._scale = plan_scale(self.compare, ref, dist)
         self.result.scaling = dict(self._scale) if self._scale else {}
+        # 帧率对齐评价：抽帧方案（相位在时间轴核对阶段搜索确定）
+        self._fm = plan_frame_match(self.compare, ref, dist)
+        self._decim = None
+        self._fm_tried = []
+        self._fm_pts = {}
+        self._fm_pos = 0
+        self._verify_done = 0
 
         size = max(self.result.in_size, self.result.out_size)
         sampled, reason = qs.should_sample(ref.duration, size, self.mode)
@@ -1133,6 +1473,8 @@ class QualityPipeline:
             self._full = True
 
         scored_seconds = sum(w.dur_s for w in self._windows)
+        est_fps = (dist.fps if (self._fm and self._fm.get("needed")
+                                and dist.fps > 0) else ref.fps)
         self.result.sampling = {
             "mode": "sampled" if not self._full else "full",
             "reason": reason,
@@ -1140,7 +1482,7 @@ class QualityPipeline:
             "window_dur": (self._windows[0].dur_s if self._windows else 0.0),
             "coverage": (scored_seconds / ref.duration if ref.duration else 0.0),
             "estimate_s": qs.estimate_seconds(
-                ref.duration, ref.width, ref.height, ref.fps,
+                ref.duration, ref.width, ref.height, est_fps,
                 scored_seconds=(None if self._full else scored_seconds),
                 n_subsample=self.n),
         }
@@ -1155,14 +1497,22 @@ class QualityPipeline:
             self._plan_ok = qs.plan_matches(
                 saved, inputs=self._plan_inputs, n_subsample=self.n,
                 model=self.model, windows=self._windows, compare=self.compare)
-        qs.save_plan(self.workdir, {
+        self._plan_data = {
             "inputs": self._plan_inputs, "n_subsample": self.n,
             "model": self.model, "mode": self.result.sampling["mode"],
             "compare": self.compare,
             "scale": (dict(self._scale) if self._scale else {}),
+            "frame_match": (dict(self._fm) if self._fm else {}),
             "windows": [w.to_dict() for w in self._windows],
-        })
+        }
+        qs.save_plan(self.workdir, self._plan_data)
 
+        if not self._verify:
+            return self._after_verify()
+        if self._fm and self._fm.get("needed"):
+            # 帧率对齐：逐窗口读「实际输出」的时间戳，并在首个窗口搜索相位
+            self._append_fm_verify(self._verify[0])
+            return True
         for i, w in enumerate(self._verify):
             self._append(f"时间轴核对 {i + 1}/{len(self._verify)}（原始）",
                          build_window_pts_command(self.ref, w.start_s, w.dur_s),
@@ -1172,8 +1522,6 @@ class QualityPipeline:
                          build_window_pts_command(self.dist, w.start_s, w.dur_s),
                          False,
                          lambda out, w=w: self._on_verify(w, "dist", out))
-        if not self._verify:
-            return self._after_verify()
         return True
 
     # -------------------------------------------------- L2 时间轴
@@ -1209,6 +1557,118 @@ class QualityPipeline:
             return self._after_verify()
         return True
 
+    # -------------------------------------------------- 帧率对齐：相位搜索与核对
+    def _append_fm_verify(self, w: qs.WindowSpec) -> None:
+        """先读成片在该窗口**实际输出**的时间戳（与评分命令同 seek / 同 -t）。"""
+        self._append(f"读取成片时间戳（窗口 {w.index + 1}）",
+                     build_frame_pts_command(self.dist, w.start_s, w.dur_s),
+                     False, lambda out, w=w: self._on_fm_dist_pts(w, out))
+
+    def _on_fm_dist_pts(self, w: qs.WindowSpec, stdout: str) -> bool:
+        pts = parse_framecrc_pts(stdout)
+        self._fm_pts[w.index] = {"dist": pts}
+        if not pts:
+            return self._reject_fm(w, None, "未能读取成片逐帧时间戳")
+        if self._decim is None:
+            self._fm_tried = []
+            self._append_fm_candidate(w, 0)
+        else:
+            self._append_fm_check(w)
+        return True
+
+    def _append_fm_candidate(self, w: qs.WindowSpec, phase: int) -> None:
+        plan = dict(self._fm or {})
+        plan["phase"] = phase
+        vf = decimate_filter(plan, w.start_s, phase)
+        self._append(f"试抽帧方案（相位 {phase}，窗口 {w.index + 1}）",
+                     build_frame_pts_command(self.ref, w.start_s, w.dur_s, vf),
+                     False,
+                     lambda out, w=w, p=phase: self._on_fm_candidate(w, p, out))
+
+    def _on_fm_candidate(self, w: qs.WindowSpec, phase: int,
+                         stdout: str) -> bool:
+        ref_pts = parse_framecrc_pts(stdout)
+        res = pair_decimated(ref_pts, self._fm_pts[w.index]["dist"],
+                             _time_tolerance(self._data["ref_spec"]),
+                             self.allow_unmatched)
+        self._fm_tried.append(phase)
+        if res["ok"]:
+            self._decim = dict(self._fm or {})
+            self._decim["phase"] = phase
+            self._plan_data["frame_match"] = dict(self._decim)
+            try:
+                qs.save_plan(self.workdir, self._plan_data)
+            except OSError:
+                pass
+            runlog.log("quality", f"帧率对齐：选定相位 {phase}（k="
+                                  f"{(self._fm or {}).get('k')}）")
+            return self._after_fm_window(w, res, ref_pts)
+        if phase + 1 < int((self._fm or {}).get("k", 1) or 1):
+            self._append_fm_candidate(w, phase + 1)
+            return True
+        return self._reject_fm(w, res, "")
+
+    def _append_fm_check(self, w: qs.WindowSpec) -> None:
+        vf = decimate_filter(self._decim or {}, w.start_s,
+                             int((self._decim or {}).get("phase", 0)))
+        self._append(f"抽帧对齐核对（窗口 {w.index + 1}）",
+                     build_frame_pts_command(self.ref, w.start_s, w.dur_s, vf),
+                     False, lambda out, w=w: self._on_fm_check(w, out))
+
+    def _on_fm_check(self, w: qs.WindowSpec, stdout: str) -> bool:
+        ref_pts = parse_framecrc_pts(stdout)
+        res = pair_decimated(ref_pts, self._fm_pts[w.index]["dist"],
+                             _time_tolerance(self._data["ref_spec"]),
+                             self.allow_unmatched)
+        if not res["ok"]:
+            return self._reject_fm(w, res, "")
+        return self._after_fm_window(w, res, ref_pts)
+
+    def _after_fm_window(self, w: qs.WindowSpec, res: dict,
+                         ref_pts: list[float]) -> bool:
+        pairing = res["pairing"]
+        dist_pts = self._fm_pts[w.index]["dist"]
+        self._fm_pts[w.index]["ref"] = ref_pts
+        self._data.setdefault("verify_by_index", {})[w.index] = {
+            "pairing": pairing, "ref_frames": len(ref_pts),
+            "dist_frames": len(dist_pts), "notes": []}
+        self._data.setdefault("pairings", []).append(pairing)
+        self._verify_done += 1
+        self._fm_pos += 1
+        if self._verify_done >= len(self._verify):
+            return self._after_verify()
+        self._append_fm_verify(self._verify[self._fm_pos])
+        return True
+
+    def _reject_fm(self, w: qs.WindowSpec, res: dict | None,
+                   note: str) -> bool:
+        """抽帧后无法与成片逐帧对应：拒绝出分（不猜、不放行）。"""
+        ref: VideoSpec = self._data["ref_spec"]
+        dist: VideoSpec = self._data["dist_spec"]
+        tol = _time_tolerance(ref)
+        if res is None:
+            detail = note or "未能读取逐帧时间戳"
+        else:
+            p = res["pairing"]
+            detail = (f"抽帧后配对 {p['matched']} 帧，未配对 "
+                      f"{p['only_ref'] + p['only_dist']} 帧"
+                      f"（允许 {res['limit']}），最大偏差 "
+                      f"{p['max_delta'] * 1000:.1f}ms（容差 {tol * 1000:.1f}ms）")
+            if self._decim is None and self._fm_tried:
+                detail += f"；已试相位 {self._fm_tried}，均无法与成片时间戳对应"
+        label = f"时间轴核对窗口 {w.start_s:.1f}s 起 {w.dur_s:.0f}s"
+        checks = list(self._data.get("l1_checks", []))
+        checks.append(CheckItem("L2", "decim_pair", "抽帧后逐帧时间戳一一对应",
+                                False, detail))
+        pre = PrecheckResult(
+            ok=False, mode="rejected", code="decim_pair",
+            reasons=[f"{label} 未通过", f"抽帧后逐帧时间戳一一对应：{detail}"],
+            checks=checks, ref=ref, dist=dist, probe=None,
+            pairing=(res["pairing"] if res else {}),
+            notes=list(self._data.get("l1_notes", [])))
+        self._reject(pre)
+        return False
+
     def _after_verify(self) -> bool:
         ref: VideoSpec = self._data["ref_spec"]
         dist: VideoSpec = self._data["dist_spec"]
@@ -1239,24 +1699,47 @@ class QualityPipeline:
 
         # L3 探针（绝对时间点，与窗口无关）
         times = probe_times(ref)
+        neighbors = bool(self._decim and dist.fps > 0 and ref.fps > 0)
+        if neighbors:
+            # 对齐到成片帧率网格：否则可能取到参考里被丢弃的那一帧
+            times = [round(t * dist.fps) / dist.fps for t in times]
         self._data["probe_times"] = times
         self._data["probe_scores"] = []
         self._data["baseline_scores"] = []
+        self._data["probe_prev_scores"] = []
+        self._data["probe_next_scores"] = []
         total = len(times)
         for i, t in enumerate(times):
             self._append(f"内容探针 {i + 1}/{total}",
                          build_probe_command(self.dist, self.ref, t,
                                              f"probe_{i}.log",
-                                             scale=self._scale),
+                                             scale=self._scale,
+                                             decim=self._decim),
                          False,
                          lambda out, i=i: self._on_probe(f"probe_{i}.log",
                                                          "probe_scores"))
-            self._append(f"错位基线 {i + 1}/{total}",
-                         build_baseline_command(self.ref, t,
-                                                f"baseline_{i}.log"),
-                         False,
-                         lambda out, i=i: self._on_probe(f"baseline_{i}.log",
-                                                         "baseline_scores"))
+            if neighbors:
+                # 帧率对齐评价：改成「前一 / 后一源帧」三方向比对，
+                # 时间戳配对证明不了内容没错位一个源帧
+                for tag, off, key, label in (
+                        ("prev", -1, "probe_prev_scores", "前一源帧"),
+                        ("next", 1, "probe_next_scores", "后一源帧")):
+                    self._append(
+                        f"邻帧探针（{label}）{i + 1}/{total}",
+                        build_neighbor_probe_command(
+                            self.dist, self.ref, t, off, dist.fps, ref.fps,
+                            f"neighbor_{tag}_{i}.log"),
+                        False,
+                        lambda out, i=i, key=key, tag=tag: self._on_probe(
+                            f"neighbor_{tag}_{i}.log", key))
+            else:
+                self._append(f"错位基线 {i + 1}/{total}",
+                             build_baseline_command(self.ref, t,
+                                                    f"baseline_{i}.log",
+                                                    decim=self._decim),
+                             False,
+                             lambda out, i=i: self._on_probe(f"baseline_{i}.log",
+                                                             "baseline_scores"))
         if total == 0:
             return self._after_probes()
         return True
@@ -1271,20 +1754,30 @@ class QualityPipeline:
         return True
 
     def _after_probes(self) -> bool:
-        probe = judge_probe(self._data.get("probe_times", []),
-                            self._data.get("probe_scores", []),
-                            self._data.get("baseline_scores", []))
         ref: VideoSpec = self._data["ref_spec"]
         dist: VideoSpec = self._data["dist_spec"]
+        neighbors = bool(self._decim and dist.fps > 0 and ref.fps > 0)
+        if neighbors:
+            probe = judge_probe_neighbors(
+                self._data.get("probe_times", []),
+                self._data.get("probe_scores", []),
+                self._data.get("probe_prev_scores", []),
+                self._data.get("probe_next_scores", []))
+            title = "内容探针（邻帧三方向比对）"
+        else:
+            probe = judge_probe(self._data.get("probe_times", []),
+                                self._data.get("probe_scores", []),
+                                self._data.get("baseline_scores", []))
+            title = "内容探针（风险探测）"
         base: PrecheckResult = self._data["l1l2"]
         checks = list(base.checks)
-        checks.append(CheckItem("L3", "probe", "内容探针（风险探测）",
+        checks.append(CheckItem("L3", "probe", title,
                                 probe.verdict == "pass", probe.detail))
         ok = probe.verdict == "pass"
         pre = PrecheckResult(
             ok=ok, mode=(self.compare if ok else "rejected"),
             code="" if ok else "probe",
-            reasons=[] if ok else [f"内容探针（风险探测）：{probe.detail}"],
+            reasons=[] if ok else [f"{title}：{probe.detail}"],
             checks=checks, ref=ref, dist=dist, probe=probe,
             pairing=base.pairing, notes=list(base.notes))
         if not ok:
@@ -1313,17 +1806,20 @@ class QualityPipeline:
                 vmaf_cmd = build_vmaf_command(self.dist, self.ref, vmaf_name,
                                               self.n, self.model,
                                               with_progress=True,
-                                              scale=self._scale)
+                                              scale=self._scale,
+                                              decim=self._decim)
                 ssim_cmd = build_ssim_command(self.dist, self.ref, ssim_name,
                                               with_progress=True,
-                                              scale=self._scale)
+                                              scale=self._scale,
+                                              decim=self._decim)
             else:
                 vmaf_cmd = build_window_vmaf_command(
                     self.dist, self.ref, w.start_s, w.dur_s, vmaf_name,
-                    self.n, self.model, with_progress=True, scale=self._scale)
+                    self.n, self.model, with_progress=True, scale=self._scale,
+                    decim=self._decim)
                 ssim_cmd = build_window_ssim_command(
                     self.dist, self.ref, w.start_s, w.dur_s, ssim_name,
-                    with_progress=True, scale=self._scale)
+                    with_progress=True, scale=self._scale, decim=self._decim)
             title = (f"窗口 {w.index + 1}/{len(self._windows)}"
                      f"（{w.start_s:.0f}s 起 {w.dur_s:.0f}s）"
                      + ("·加密采样" if w.refine else ""))
@@ -1375,7 +1871,7 @@ class QualityPipeline:
         ref: VideoSpec = self._data["ref_spec"]
         win.vmaf = summary
         win.raw_vmaf_path = str(self.workdir / log_name)
-        win.worst_frames = pick_worst_frames(frames, ref.fps)
+        win.worst_frames = pick_worst_frames(frames, self._score_fps())
         return True
 
     def _on_window_ssim(self, w: qs.WindowSpec, log_name: str) -> bool:
@@ -1425,6 +1921,8 @@ class QualityPipeline:
                 "raw_vmaf_path": win.raw_vmaf_path,
                 "raw_ssim_path": win.raw_ssim_path,
                 "elapsed_s": win.elapsed_s,
+                "decim_phase": ((self._decim or {}).get("phase")
+                                if self._decim else None),
             })
         except Exception as e:  # noqa: BLE001
             runlog.log("quality", f"保存窗口结论失败：{e}")
@@ -1432,6 +1930,10 @@ class QualityPipeline:
     def _restore_window(self, w: qs.WindowSpec, meta: dict
                         ) -> WindowResult | None:
         try:
+            # 抽帧相位变了就不能复用旧结论（旧分数是按另一套抽帧规则算的）
+            want = (self._decim or {}).get("phase") if self._decim else None
+            if meta.get("decim_phase") != want:
+                return None
             win = WindowResult(
                 index=w.index, start_s=w.start_s, dur_s=w.dur_s,
                 refine=w.refine, verdict=meta.get("verdict", "ok"),
@@ -1498,9 +2000,10 @@ class QualityPipeline:
 
     def _finish_ok(self) -> None:
         ref: VideoSpec = self._data["ref_spec"]
+        dist: VideoSpec = self._data["dist_spec"]
         windows = [self._results[k] for k in sorted(self._results)]
         vmaf, ssim, worst, low, low_stats = aggregate_windows(
-            windows, ref.fps, n_subsample=self.n, model=self.model)
+            windows, self._score_fps(), n_subsample=self.n, model=self.model)
         result = self.result
         result.windows = windows
         result.vmaf = vmaf
@@ -1515,6 +2018,7 @@ class QualityPipeline:
         result.mode = self.compare
         result.compare = self.compare
         result.scaling = dict(self._scale) if self._scale else {}
+        result.fps_align = (dict(self._decim) if self._decim else {})
         result.ok = vmaf is not None
         result.sampling["resumed_windows"] = self._resumed
         result.elapsed_s = time.time() - self._t0
@@ -1528,6 +2032,14 @@ class QualityPipeline:
                     f"本次为缩放评价：{side} {result.scaling['from']} → "
                     f"{result.scaling['to']}（{result.scaling['flags']}），"
                     f"分数不可与严格模式的结果直接比较")
+            if result.fps_align:
+                fa = result.fps_align
+                result.warnings.append(
+                    f"本次为帧率对齐评价：原始 {fa.get('ref_fps', 0):.3f} fps → "
+                    f"成片 {fa.get('dist_fps', 0):.3f} fps"
+                    f"（整数倍 {fa.get('k')}，相位 {fa.get('phase')}），"
+                    f"参考已抽帧到成片帧率后再比较；分数只反映编码损失，"
+                    f"不含降帧率本身的损失，不可与严格模式或缩放评价的结果直接比较")
             if self._resumed:
                 result.warnings.append(
                     f"本次续跑复用了 {self._resumed} 个已完成窗口的结果")
@@ -1727,6 +2239,15 @@ def render_report(result: QualityResult) -> str:
         lines.append(f"  缩放            {side} {sc.get('from', '')} → "
                      f"{sc.get('to', '')}（{sc.get('flags', SCALE_FLAGS)}）")
         lines.append("  说明            缩放评价的分数不可与严格模式的结果直接比较")
+    if result.fps_align:
+        fa = result.fps_align
+        lines.append(f"  帧率对齐        原始 {fa.get('ref_fps', 0):.3f} fps → "
+                     f"成片 {fa.get('dist_fps', 0):.3f} fps"
+                     f"（整数倍 {fa.get('k')}，相位 {fa.get('phase')}）")
+        lines.append("  抽帧规则        参考只保留绝对时间落在成片帧率网格上的帧"
+                     "（按时间锚定，源有丢帧缺口仍对齐）")
+        lines.append("  说明            分数只反映编码损失，不含降帧率本身的损失；"
+                     "不可与严格模式或缩放评价的结果直接比较")
     if sampling.get("mode") == "sampled":
         lines.append(f"  抽样            {sampling.get('window_count', 0)} 个窗口 × "
                      f"{sampling.get('window_dur', 0):.0f}s，"

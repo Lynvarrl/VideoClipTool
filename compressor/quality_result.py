@@ -75,6 +75,10 @@ class ProbeResult:
       suspect      探针接近错位基线，疑似时间轴错位
       inconclusive 画面过于静态，无法验证对齐
       failed       探针未取得有效分数
+
+    帧率对齐评价（参考抽帧到成片帧率）不用「参考自身错位基线」，
+    改用三方向比对：成片同一帧分别对参考的「同时间 / 前一源帧 / 后一源帧」，
+    结果记在 ``neighbor_prev`` / ``neighbor_next`` 里。
     """
 
     times: list[float] = field(default_factory=list)
@@ -82,6 +86,9 @@ class ProbeResult:
     baseline_scores: list[float] = field(default_factory=list)
     verdict: str = "failed"
     detail: str = ""
+    # 帧率对齐评价专用：成片同一帧对参考「前一 / 后一源帧」的 SSIM
+    neighbor_prev: list[float] = field(default_factory=list)
+    neighbor_next: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -180,9 +187,11 @@ class QualityResult:
     sampling: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
-    # 评价模式：strict / final_view / same_res；scaling 记录实际缩放
+    # 评价模式：strict / final_view / same_res / frame_match；
+    # scaling 记录实际缩放，fps_align 记录实际抽帧方案（相位等）
     compare: str = "strict"
     scaling: dict = field(default_factory=dict)
+    fps_align: dict = field(default_factory=dict)
 
     # 收益区
     in_size: int = 0
