@@ -147,9 +147,10 @@ def qtime_to_ms(t: QTime) -> int:
     return _QTIME_BASE.msecsTo(t)
 
 
-def unique_output_filename(directory: str, stem: str, ext: str = ".mp4") -> str:
-    """生成不与现有文件冲突的输出文件名：``<stem>_拼接.mp4``，冲突时追加 _2、_3。"""
-    base = f"{stem.strip()}{OUTPUT_SUFFIX}"
+def unique_output_filename(directory: str, stem: str, ext: str = ".mp4",
+                           suffix: str = OUTPUT_SUFFIX) -> str:
+    """生成不与现有文件冲突的输出文件名：``<stem><suffix>.mp4``，冲突时追加 _2、_3。"""
+    base = f"{stem.strip()}{suffix}"
     candidate = f"{base}{ext}"
     i = 2
     while os.path.exists(os.path.join(directory, candidate)):
@@ -276,6 +277,10 @@ class MainWindow(QMainWindow):
         # 用户是否手动改过输出目录/文件名（手动后不再自动覆盖）
         self._output_dir_touched = False
         self._output_name_touched = False
+        # 当前输出目录/文件名是按哪个源视频、哪种后缀自动填出来的：
+        # 源切换时据此判断是否需要重新跟随（同一源、同一后缀重复调用保持幂等）
+        self._output_auto_path = ""
+        self._output_auto_suffix = ""
         # 用户是否手动改过当前源的入点/出点（改过则不再被自动重置覆盖）
         self._marks_user_set = False
 
@@ -1039,7 +1044,8 @@ class MainWindow(QMainWindow):
             new_paths.append(path)
         self._start_probe(new_paths)
         if new_paths:
-            self._auto_fill_output(new_paths[0])
+            # 输出设置始终跟随「当前源」：已有当前源时保持不动，避免和预览/导出一致性错位
+            self._auto_fill_output(self.cmb_source.currentData() or new_paths[0])
 
     # ---- 整片拼接：批量加入整段视频 ----
 
@@ -1094,24 +1100,44 @@ class MainWindow(QMainWindow):
             return self._whole_clips
         return self._clips
 
-    def _auto_fill_output(self, reference_path: str) -> None:
-        """首次导入时智能填充输出目录（源所在目录）与文件名（源名_拼接.mp4）。
+    def _auto_fill_output(self, reference_path: str,
+                          suffix: str = OUTPUT_SUFFIX) -> None:
+        """让输出目录与文件名跟随 ``reference_path``（当前源视频）。
 
-        用户已手动编辑过对应字段则不再覆盖；自动生成的文件名会避让已存在文件。
+        输出目录取源所在目录、文件名取「源名 + suffix」。用户手动编辑过的字段
+        不再覆盖；同一源 + 同一后缀重复调用是幂等的（不会因为探测完成等回调
+        反复重算文件名）。自动生成的文件名会避让已存在的文件。
         """
+        if not reference_path:
+            return
+        if (reference_path == self._output_auto_path
+                and suffix == self._output_auto_suffix):
+            return
+
         source_dir = os.path.dirname(reference_path)
-        if (not self._output_dir_touched
-                and not self.edit_dir.text().strip() and source_dir):
+        if not self._output_dir_touched and source_dir:
             self.edit_dir.setText(source_dir)
             self._last_output_dir = source_dir
 
-        current_name = self.edit_name.text().strip()
-        if (not self._output_name_touched
-                and (not current_name or current_name == DEFAULT_OUTPUT_NAME)):
+        if not self._output_name_touched:
+            current_name = self.edit_name.text().strip()
             stem = os.path.splitext(os.path.basename(reference_path))[0]
             ext = os.path.splitext(current_name)[1] or ".mp4"
             out_dir = self.edit_dir.text().strip() or source_dir
-            self.edit_name.setText(unique_output_filename(out_dir, stem, ext))
+            self.edit_name.setText(
+                unique_output_filename(out_dir, stem, ext, suffix))
+
+        self._output_auto_path = reference_path
+        self._output_auto_suffix = suffix
+
+    def _clear_auto_output(self) -> None:
+        """没有源视频时清掉自动生成的输出设置（手动设置过的保留）。"""
+        self._output_auto_path = ""
+        self._output_auto_suffix = ""
+        if not self._output_dir_touched:
+            self.edit_dir.clear()
+        if not self._output_name_touched:
+            self.edit_name.setText(DEFAULT_OUTPUT_NAME)
 
     def _start_probe(self, paths: List[str]) -> None:
         if not paths:
@@ -1152,15 +1178,23 @@ class MainWindow(QMainWindow):
             self.cmb_audio_track.clear()
             self.cmb_audio_track.setEnabled(False)
             self.cmb_audio_track.blockSignals(False)
+            self._clear_auto_output()
+            self._refresh_summary()
             return
+
+        # 当前源变了：输出目录/文件名跟随新源（用户手动改过的字段保持不变）
+        self._auto_fill_output(path)
+
         if path in self._source_errors:
             self.lbl_source_info.setText(f"探测失败：{self._source_errors[path]}")
             self.lbl_preview.setText("该文件无法识别，无法预览；仍可在确认源文件后重新导入。")
+            self._refresh_summary()
             return
         media = self._sources.get(path)
         if media is None:
             self.lbl_source_info.setText("正在探测媒体信息…")
             self.lbl_preview.setText("正在准备预览…")
+            self._refresh_summary()
             return
 
         lines = [
@@ -1206,6 +1240,7 @@ class MainWindow(QMainWindow):
         self.cmb_audio_track.blockSignals(False)
         self.player.setSource(QUrl.fromLocalFile(path))
         self.lbl_preview.setText("预览就绪：播放或拖到目标位置后点「设为入点/出点」。")
+        self._refresh_summary()
 
     def _remove_current_source(self) -> None:
         path = self.cmb_source.currentData()
@@ -1220,8 +1255,16 @@ class MainWindow(QMainWindow):
                 return
         self._sources.pop(path, None)
         self._source_errors.pop(path, None)
+        # 移除当前源视为结束这一个视频的处理：输出设置回到「自动跟随」，
+        # 之后导入/切到下一个视频时目录与文件名会跟着新源更新，不再残留旧文件名。
+        self._output_dir_touched = False
+        self._output_name_touched = False
+        self._output_auto_path = ""
+        self._output_auto_suffix = ""
         idx = self.cmb_source.currentIndex()
+        self.cmb_source.blockSignals(True)
         self.cmb_source.removeItem(idx)
+        self.cmb_source.blockSignals(False)
         self._on_source_changed(reset_marks=True)
 
     # ------------------------------------------------------------------

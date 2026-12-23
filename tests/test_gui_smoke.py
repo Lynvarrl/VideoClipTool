@@ -369,3 +369,108 @@ class TestAutoFillOutput:
         (tmp_path / "v_拼接.mp4").write_bytes(b"")
         (tmp_path / "v_拼接_2.mp4").write_bytes(b"")
         assert unique_output_filename(str(tmp_path), "v") == "v_拼接_3.mp4"
+
+    def test_switching_source_updates_auto_output(self, window, tmp_path):
+        """回归：切换当前源后，自动填充的输出目录与文件名跟随新源。"""
+        dir_a = tmp_path / "甲"
+        dir_b = tmp_path / "乙"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        path_a = str(dir_a / "第一集.mp4")
+        path_b = str(dir_b / "第二集.mp4")
+        _register_source(window, path=path_a)
+        _register_source(window, path=path_b)
+
+        window.cmb_source.setCurrentIndex(window.cmb_source.findData(path_a))
+        assert window.edit_dir.text() == str(dir_a)
+        assert window.edit_name.text() == "第一集_拼接.mp4"
+
+        window.cmb_source.setCurrentIndex(window.cmb_source.findData(path_b))
+        assert window.edit_dir.text() == str(dir_b)
+        assert window.edit_name.text() == "第二集_拼接.mp4"
+
+    def test_remove_then_add_next_follows_new_source(self, window, tmp_path,
+                                                      monkeypatch):
+        """回归：处理完一个视频，移除当前源再换成下一个，输出不再残留旧文件名。"""
+        from main_window import DEFAULT_OUTPUT_NAME
+
+        monkeypatch.setattr(window, "_start_probe", lambda paths: None)
+        dir_a = tmp_path / "甲"
+        dir_b = tmp_path / "乙"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        video_a = dir_a / "旧视频.mp4"
+        video_b = dir_b / "新视频.mp4"
+        video_a.write_bytes(b"x")
+        video_b.write_bytes(b"x")
+
+        window.add_videos([str(video_a)])
+        assert window.edit_dir.text() == str(dir_a)
+        assert window.edit_name.text() == "旧视频_拼接.mp4"
+
+        window._remove_current_source()
+        assert window.edit_dir.text() == ""
+        assert window.edit_name.text() == DEFAULT_OUTPUT_NAME
+
+        window.add_videos([str(video_b)])
+        assert window.edit_dir.text() == str(dir_b)
+        assert window.edit_name.text() == "新视频_拼接.mp4"
+
+    def test_remove_current_source_switches_output_to_remaining(self, window,
+                                                                 tmp_path):
+        dir_a = tmp_path / "甲"
+        dir_b = tmp_path / "乙"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        path_a = str(dir_a / "a.mp4")
+        path_b = str(dir_b / "b.mp4")
+        _register_source(window, path=path_a)
+        _register_source(window, path=path_b)
+        window.cmb_source.setCurrentIndex(window.cmb_source.findData(path_a))
+        assert window.edit_name.text() == "a_拼接.mp4"
+
+        window._remove_current_source()
+        assert window.cmb_source.currentData() == path_b
+        assert window.edit_dir.text() == str(dir_b)
+        assert window.edit_name.text() == "b_拼接.mp4"
+
+    def test_manual_output_preserved_on_source_switch(self, window, tmp_path):
+        """手动改过的输出目录/文件名不因切源被覆盖。"""
+        _register_source(window, path=str(tmp_path / "a.mp4"))
+        _register_source(window, path=str(tmp_path / "b.mp4"))
+        window.cmb_source.setCurrentIndex(0)
+        window.edit_dir.setText("D:/manual_out")
+        window._output_dir_touched = True
+        window.edit_name.setText("my.mp4")
+        window._output_name_touched = True
+        window.cmb_source.setCurrentIndex(1)
+        assert window.edit_dir.text() == "D:/manual_out"
+        assert window.edit_name.text() == "my.mp4"
+
+    def test_remove_resets_manual_output_to_auto_mode(self, window, tmp_path,
+                                                      monkeypatch):
+        """移除当前源后回到自动跟随：下一个视频不会沿用上一个的手动文件名。"""
+        from main_window import DEFAULT_OUTPUT_NAME
+
+        monkeypatch.setattr(window, "_start_probe", lambda paths: None)
+        dir_a = tmp_path / "甲"
+        dir_b = tmp_path / "乙"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        video_a = dir_a / "a.mp4"
+        video_b = dir_b / "b.mp4"
+        video_a.write_bytes(b"x")
+        video_b.write_bytes(b"x")
+        window.add_videos([str(video_a)])
+        window.edit_dir.setText("D:/manual_out")
+        window._output_dir_touched = True
+        window.edit_name.setText("custom.mp4")
+        window._output_name_touched = True
+
+        window._remove_current_source()
+        assert window.edit_dir.text() == ""
+        assert window.edit_name.text() == DEFAULT_OUTPUT_NAME
+
+        window.add_videos([str(video_b)])
+        assert window.edit_dir.text() == str(dir_b)
+        assert window.edit_name.text() == "b_拼接.mp4"
