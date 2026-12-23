@@ -1,0 +1,710 @@
+# -*- coding: utf-8 -*-
+"""画质分析（阶段 0 MVP）测试。
+
+分两类：
+
+* **纯逻辑**（不需要 ffmpeg）：命令锁死点、解析、统计、预检判定；
+* **端到端**（需要 ffmpeg + libvmaf，缺失时跳过）：错位一帧、帧率不一致、
+  帧数不一致、输入顺序颠倒、Windows 日志路径、严格模式全流程。
+"""
+
+import dataclasses
+import json
+import os
+import subprocess
+
+import pytest
+
+from compressor import quality
+from compressor import quality_sampling as qs
+from compressor.quality_result import (QualityResult, VideoSpec, VmafSummary,
+                                       WindowResult)
+from compressor.tools import CREATE_NO_WINDOW, FFMPEG
+
+
+def _ffmpeg_ok() -> bool:
+    try:
+        return subprocess.run([FFMPEG, "-version"], capture_output=True,
+                              creationflags=CREATE_NO_WINDOW).returncode == 0
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def _gen(args: list, path) -> None:
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"] + args + [str(path)]
+    subprocess.run(cmd, check=True, creationflags=CREATE_NO_WINDOW)
+
+
+# ============================================================ 命令锁死点
+def test_vmaf_command_locks_distorted_input_first():
+    cmd = quality.build_vmaf_command("成片.mp4", "原始.mp4")
+    inputs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
+    assert inputs == ["成片.mp4", "原始.mp4"]
+
+
+def test_vmaf_command_uses_subsample_and_never_framestep():
+    cmd = quality.build_vmaf_command("d.mp4", "r.mp4", n_subsample=5)
+    lavfi = cmd[cmd.index("-lavfi") + 1]
+    assert "libvmaf" in lavfi
+    assert "n_subsample=5" in lavfi
+    assert "framestep" not in " ".join(cmd)
+
+
+def test_vmaf_command_log_path_is_relative_filename():
+    cmd = quality.build_vmaf_command("d.mp4", "r.mp4")
+    lavfi = cmd[cmd.index("-lavfi") + 1]
+    assert "log_path=vmaf.json" in lavfi
+    assert ":" not in lavfi.split("log_path=")[1].split(":")[0]
+
+
+def test_log_name_rejects_windows_absolute_path():
+    with pytest.raises(ValueError):
+        quality.build_vmaf_command("d.mp4", "r.mp4",
+                                   log_name="E:/tmp/vmaf.json")
+    with pytest.raises(ValueError):
+        quality.build_ssim_command("d.mp4", "r.mp4",
+                                   log_name="sub/ssim.log")
+
+
+def test_escape_filter_path_windows_drive():
+    assert quality.escape_filter_path(r"E:\Images\x.json") == \
+        "E\\\\:/Images/x.json"
+
+
+def test_probe_command_seeks_both_inputs_equally():
+    cmd = quality.build_probe_command("d.mp4", "r.mp4", 1.5, "probe_0.log")
+    seeks = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-ss"]
+    assert seeks == ["1.5000", "1.5000"]
+    assert "-frames:v" in cmd
+
+
+def test_baseline_command_uses_single_input_and_adjacent_frames():
+    cmd = quality.build_baseline_command("r.mp4", 1.5, "baseline_0.log")
+    assert cmd.count("-i") == 1
+    lavfi = cmd[cmd.index("-lavfi") + 1]
+    assert "split" in lavfi and "trim=start_frame=1" in lavfi
+
+
+# ============================================================ 解析与统计
+def test_parse_vmaf_json(tmp_path):
+    data = {
+        "version": "abc123",
+        "fps": 1304.35,          # libvmaf 内部速率，不是视频帧率
+        "frames": [
+            {"frameNum": 0, "metrics": {"vmaf": 90.0}},
+            {"frameNum": 5, "metrics": {"vmaf": 80.0}},
+            {"frameNum": 10, "metrics": {"vmaf": 100.0}},
+        ],
+        "pooled_metrics": {
+            "vmaf": {"min": 80.0, "max": 100.0, "mean": 90.0,
+                     "harmonic_mean": 89.1},
+            "psnr_y": {"mean": 41.5},
+        },
+    }
+    p = tmp_path / "vmaf.json"
+    p.write_text(json.dumps(data), encoding="utf-8")
+
+    summary, frames = quality.parse_vmaf_json(str(p),
+                                              model="version=vmaf_v0.6.1",
+                                              n_subsample=5)
+    assert frames == [(0, 90.0), (5, 80.0), (10, 100.0)]
+    assert summary.mean == 90.0
+    assert summary.minimum == 80.0
+    assert summary.maximum == 100.0
+    assert summary.harmonic_mean == 89.1
+    assert summary.p5 == 80.0          # 最近秩：ceil(0.05×3)=1 → 最小值
+    assert summary.psnr_y_mean == 41.5
+    assert summary.libvmaf_version == "abc123"
+    assert summary.frames_scored == 3
+    assert summary.n_subsample == 5
+
+
+def test_parse_ssim_log(tmp_path):
+    p = tmp_path / "ssim.log"
+    p.write_text("n:1 Y:0.98 U:0.99 V:0.99 All:0.9850 (18.2)\n"
+                 "n:2 Y:0.96 U:0.97 V:0.97 All:0.9650 (14.6)\n",
+                 encoding="utf-8")
+    s = quality.parse_ssim_log(str(p))
+    assert s.frames == 2
+    assert s.mean_all == pytest.approx(0.975)
+    assert s.mean_y == pytest.approx(0.97)
+    assert s.minimum_all == pytest.approx(0.965)
+
+
+def test_parse_probe_score(tmp_path):
+    p = tmp_path / "probe_0.log"
+    p.write_text("n:1 Y:0.91 U:0.90 V:0.90 All:0.9096 (10.4)\n",
+                 encoding="utf-8")
+    assert quality.parse_probe_score(p) == pytest.approx(0.9096)
+    assert quality.parse_probe_score(tmp_path / "缺失.log") is None
+
+
+def test_percentile_nearest_rank():
+    assert quality.percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.05) == 1
+    assert quality.percentile([], 0.05) == 0.0
+
+
+def test_worst_frames_time_uses_stream_fps():
+    frames = [(0, 90.0), (30, 70.0), (15, 80.0)]
+    worst = quality.pick_worst_frames(frames, fps=30.0, count=2)
+    assert [w.frame_num for w in worst] == [30, 15]
+    assert worst[0].time_s == pytest.approx(1.0)
+    assert worst[1].time_s == pytest.approx(0.5)
+
+
+# ============================================================ L3 判定
+def test_judge_probe_pass():
+    r = quality.judge_probe([1.0], [0.97], [0.90])
+    assert r.verdict == "pass"
+
+
+def test_judge_probe_suspect_when_close_to_baseline():
+    r = quality.judge_probe([1.0], [0.91], [0.90])
+    assert r.verdict == "suspect"
+
+
+def test_judge_probe_inconclusive_on_static_content():
+    r = quality.judge_probe([1.0], [0.995], [0.994])
+    assert r.verdict == "inconclusive"
+
+
+def test_judge_probe_failed_without_scores():
+    r = quality.judge_probe([1.0], [], [])
+    assert r.verdict == "failed"
+
+
+# ============================================================ 预检判定
+def _spec(**kw) -> VideoSpec:
+    base = dict(path="x.mp4", width=640, height=360, pix_fmt="yuv420p",
+                color_range="", color_space="", color_transfer="",
+                color_primaries="", avg_frame_rate="30/1", r_frame_rate="30/1",
+                start_time=0.0, duration=4.0, frame_count=120)
+    base.update(kw)
+    return VideoSpec(**base)
+
+
+def _pts(n: int = 120, fps: float = 30.0) -> list:
+    return [i / fps for i in range(n)]
+
+
+def _pass_probe() -> quality.ProbeResult:
+    return quality.judge_probe([1.0], [0.97], [0.90])
+
+
+def test_precheck_passes_in_strict_mode():
+    pre = quality.evaluate_precheck(_spec(), _spec(), _pts(), _pts(),
+                                    probe=_pass_probe())
+    assert pre.ok is True
+    assert pre.mode == "strict"
+    assert pre.reasons == []
+
+
+@pytest.mark.parametrize("field,value,code", [
+    ("width", 320, "resolution"),
+    ("height", 180, "resolution"),
+    ("pix_fmt", "yuv420p10le", "pix_fmt"),
+    ("avg_frame_rate", "24/1", "fps"),
+    ("duration", 4.5, "duration"),
+    ("start_time", 0.5, "start_time"),
+    ("color_space", "bt709", "color"),
+    ("is_vfr", True, "vfr"),
+    ("is_hdr", True, "hdr"),
+])
+def test_precheck_rejects_mismatch(field, value, code):
+    pre = quality.evaluate_precheck(_spec(), _spec(**{field: value}),
+                                    _pts(), _pts(), probe=_pass_probe())
+    assert pre.ok is False
+    assert pre.mode == "rejected"
+    assert pre.code == code
+    assert pre.reasons
+
+
+def test_precheck_tolerates_small_count_mismatch_with_note():
+    """少量未配对（录制丢帧 / 补帧）不拒绝，但必须留备注。"""
+    pre = quality.evaluate_precheck(_spec(), _spec(), _pts(120), _pts(119),
+                                    probe=_pass_probe())
+    assert pre.ok is True
+    assert pre.pairing["matched"] == 119
+    assert pre.pairing["only_ref"] == 1
+    assert any("未能一一对应" in n for n in pre.notes)
+
+
+def test_precheck_rejects_large_count_mismatch():
+    pre = quality.evaluate_precheck(_spec(), _spec(), _pts(120), _pts(60),
+                                    probe=_pass_probe())
+    assert pre.ok is False
+    assert pre.code == "frame_count"
+
+
+def test_precheck_rejects_pts_misalignment():
+    shifted = [p + 0.5 for p in _pts()]
+    pre = quality.evaluate_precheck(_spec(), _spec(), _pts(), shifted,
+                                    probe=_pass_probe())
+    assert pre.ok is False
+    assert pre.code == "pts_pair"
+
+
+def test_precheck_accepts_non_uniform_pts_when_both_sides_match():
+    """两侧都有同样的丢帧缺口时仍然可比：间隔是否均匀不再作为拒绝理由。"""
+    vfr = [i / 30.0 if i % 3 else i / 30.0 + 0.05 for i in range(120)]
+    pre = quality.evaluate_precheck(_spec(), _spec(), vfr, list(vfr),
+                                    probe=_pass_probe())
+    assert pre.ok is True
+    assert any("丢帧缺口" in n for n in pre.notes)
+
+
+def test_precheck_rejects_non_uniform_pattern_mismatch():
+    """一侧均匀、另一侧有缺口：靠配对拦下（这才是会静默错配的情况）。"""
+    vfr = [i / 30.0 if i % 3 else i / 30.0 + 0.05 for i in range(120)]
+    pre = quality.evaluate_precheck(_spec(), _spec(), vfr, _pts(),
+                                    probe=_pass_probe())
+    assert pre.ok is False
+    assert pre.code == "pts_pair"
+
+
+def test_precheck_rejects_probe_suspect():
+    probe = quality.judge_probe([1.0], [0.91], [0.90])
+    pre = quality.evaluate_precheck(_spec(), _spec(), _pts(), _pts(),
+                                    probe=probe)
+    assert pre.ok is False
+    assert pre.code == "probe"
+
+
+def test_precheck_rejects_probe_inconclusive():
+    probe = quality.judge_probe([1.0], [0.995], [0.994])
+    pre = quality.evaluate_precheck(_spec(), _spec(), _pts(), _pts(),
+                                    probe=probe)
+    assert pre.ok is False
+    assert pre.code == "probe"
+    assert any("静态" in r for r in pre.reasons)
+
+
+def test_precheck_without_probe_can_pass_when_not_required():
+    pre = quality.evaluate_precheck(_spec(), _spec(), _pts(), _pts(),
+                                    probe=None, require_probe=False)
+    assert pre.ok is True
+    assert all(c.layer != "L3" for c in pre.checks)
+
+
+def test_precheck_requires_probe_by_default():
+    pre = quality.evaluate_precheck(_spec(), _spec(), _pts(), _pts(),
+                                    probe=None)
+    assert pre.ok is False
+    assert pre.code == "probe"
+
+
+# ============================================================ 结果与报告
+def test_quality_result_keeps_no_per_frame_data():
+    names = {f.name for f in dataclasses.fields(QualityResult)}
+    assert "frames" not in names
+    assert {"raw_vmaf_path", "raw_ssim_path"} <= names
+
+
+def test_render_report_rejected_shows_reason_without_score():
+    pre = quality.evaluate_precheck(_spec(), _spec(width=320), _pts(), _pts(),
+                                    probe=None, require_probe=False)
+    text = quality.render_report(QualityResult(ok=False, precheck=pre))
+    assert "未给出画质分数" in text
+    assert "VMAF 平均" not in text
+    assert "分辨率一致" in text
+
+
+# ============================================================ 端到端
+@pytest.fixture(scope="module")
+def clips(tmp_path_factory):
+    if not _ffmpeg_ok():
+        pytest.skip("未找到 ffmpeg")
+    if not quality.libvmaf_available():
+        pytest.skip("本机 ffmpeg 未编译 libvmaf")
+    d = tmp_path_factory.mktemp("quality")
+    ref = d / "ref.mp4"
+    dist = d / "dist.mp4"
+    shift = d / "dist_shift.mp4"
+    fps24 = d / "dist_24.mp4"
+    short = d / "dist_short.mp4"
+    long_ref = d / "long_ref.mp4"
+    long_dist = d / "long_dist.mp4"
+    _gen(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=3",
+          "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"], ref)
+    _gen(["-i", str(ref), "-c:v", "libx264", "-crf", "32",
+          "-pix_fmt", "yuv420p"], dist)
+    # 错位一帧：元数据（帧率/时长/帧数/起始时间）与参考完全一致
+    _gen(["-i", str(ref),
+          "-vf", "trim=start_frame=1,setpts=PTS-STARTPTS,"
+                 "tpad=stop_mode=clone:stop=1",
+          "-c:v", "libx264", "-crf", "32", "-pix_fmt", "yuv420p"], shift)
+    _gen(["-i", str(ref), "-r", "24", "-c:v", "libx264", "-crf", "32",
+          "-pix_fmt", "yuv420p"], fps24)
+    _gen(["-i", str(ref), "-frames:v", "60", "-c:v", "libx264", "-crf", "32",
+          "-pix_fmt", "yuv420p"], short)
+    # 12 秒素材：窗口时长下限是 5 秒，太短的片子无法真正抽样
+    _gen(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=12",
+          "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"], long_ref)
+    _gen(["-i", str(long_ref), "-c:v", "libx264", "-crf", "32",
+          "-pix_fmt", "yuv420p"], long_dist)
+    return {"ref": str(ref), "dist": str(dist), "shift": str(shift),
+            "fps24": str(fps24), "short": str(short),
+            "long_ref": str(long_ref), "long_dist": str(long_dist)}
+
+
+def test_end_to_end_strict_mode(clips, tmp_path):
+    result = quality.analyze(clips["dist"], clips["ref"], tmp_path)
+    assert result.ok is True
+    assert result.mode == "strict"
+    assert result.precheck.ok is True
+
+    total = result.windows[0].ref_frames if result.windows else 0
+    assert total > 0
+    assert result.vmaf.frames_scored == -(-total // 5)   # n_subsample=5
+    assert result.ssim.frames == total                    # SSIM 全量
+    assert 40.0 <= result.vmaf.mean <= 100.0
+    assert 0.0 < result.ssim.mean_all <= 1.0
+    assert result.worst_frames
+    scores = [w.score for w in result.worst_frames]
+    assert scores == sorted(scores)
+
+    # 原始数据与汇总分离：结果里只有路径，文件在 workdir
+    assert os.path.isfile(result.raw_vmaf_path)
+    assert os.path.isfile(result.raw_ssim_path)
+    assert result.raw_vmaf_path.endswith("vmaf.json")
+
+    # 收益区
+    assert result.in_size > 0 and result.out_size > 0
+    assert result.saved_ratio > 0
+
+    text = quality.render_report(result)
+    assert "VMAF 平均" in text and "测量口径" in text
+
+
+def test_end_to_end_rejects_one_frame_shift(clips, tmp_path):
+    result = quality.analyze(clips["shift"], clips["ref"], tmp_path)
+    assert result.ok is False
+    assert result.vmaf is None and result.ssim is None
+    assert result.precheck.code == "probe"
+    assert any("错位" in r or "探针" in r for r in result.precheck.reasons)
+    assert "未给出画质分数" in quality.render_report(result)
+
+
+def test_end_to_end_rejects_fps_change(clips, tmp_path):
+    result = quality.analyze(clips["fps24"], clips["ref"], tmp_path)
+    assert result.ok is False
+    assert result.precheck.code == "fps"
+
+
+def test_end_to_end_rejects_frame_count_change(clips, tmp_path):
+    result = quality.analyze(clips["short"], clips["ref"], tmp_path)
+    assert result.ok is False
+    # 时长先被 L1 拦下；即使时长凑巧一致，帧数也会被 L2 拦下
+    assert result.precheck.code in ("duration", "frame_count")
+
+
+def test_end_to_end_log_written_in_workdir_with_drive_letter(clips, tmp_path):
+    """Windows 绝对路径会破坏 filter 解析：必须靠「相对文件名 + 工作目录」。"""
+    workdir = tmp_path / "带 空格 的目录"
+    workdir.mkdir()
+    result = quality.analyze(clips["dist"], clips["ref"], workdir)
+    assert result.ok is True
+    assert (workdir / "vmaf.json").is_file()
+    assert (workdir / "ssim.log").is_file()
+
+
+def test_swapped_input_order_changes_score(clips, tmp_path):
+    """顺序必须锁死的实证：手动颠倒输入会得到不同分数。"""
+    def mean_of(dist, ref, name):
+        cmd = quality.build_vmaf_command(dist, ref, log_name=name)
+        proc = subprocess.run(cmd, cwd=str(tmp_path), capture_output=True,
+                              text=True, creationflags=CREATE_NO_WINDOW)
+        assert proc.returncode == 0, proc.stderr[-300:]
+        summary, _ = quality.parse_vmaf_json(tmp_path / name)
+        return summary.mean
+
+    correct = mean_of(clips["dist"], clips["ref"], "correct.json")
+    swapped = mean_of(clips["ref"], clips["dist"], "swapped.json")
+    assert abs(correct - swapped) > 0.01
+
+
+# ============================================================ 时间轴配对
+def test_match_timestamps_basic():
+    m = quality.match_timestamps([0.0, 0.1, 0.2], [0.0, 0.1, 0.2], 0.01)
+    assert m == {"matched": 3, "only_ref": 0, "only_dist": 0, "max_delta": 0.0}
+
+
+def test_match_timestamps_with_extra_frame_in_dist():
+    m = quality.match_timestamps([0.0, 0.1, 0.2], [0.0, 0.05, 0.1, 0.2], 0.01)
+    assert m["matched"] == 3
+    assert m["only_dist"] == 1
+    assert m["only_ref"] == 0
+
+
+def test_unmatched_limit():
+    assert quality.unmatched_limit(10) == quality.PAIR_ABS_LIMIT
+    assert quality.unmatched_limit(1000) == 5
+
+
+def test_gap_summary():
+    pts = [0.0, 0.016, 0.032, 0.082, 0.098]
+    g = quality.gap_summary(pts, 1 / 60)
+    assert g["count"] == 1
+    assert g["max_gap"] == pytest.approx(0.05)
+
+
+# ============================================================ 抽样规划
+def test_should_sample_auto():
+    assert qs.should_sample(60.0, 100 * 1024 ** 2)[0] is False
+    assert qs.should_sample(3600.0, 100 * 1024 ** 2)[0] is True
+    assert qs.should_sample(60.0, 3 * 1024 ** 3)[0] is True
+    assert qs.should_sample(60.0, 1024, "sampled")[0] is True
+    assert qs.should_sample(9999.0, 10 ** 12, "full")[0] is False
+
+
+def test_plan_windows_evenly_spread():
+    windows = qs.plan_windows(1000.0, count=5, win_dur=60.0)
+    assert len(windows) == 5
+    assert all(w.dur_s == 60.0 for w in windows)
+    assert windows[0].start_s > 0
+    assert windows[-1].start_s + windows[-1].dur_s <= 1000.0
+    starts = [w.start_s for w in windows]
+    assert starts == sorted(starts)
+
+
+def test_plan_windows_degrades_to_full_for_short_clip():
+    windows = qs.plan_windows(30.0, count=5, win_dur=60.0)
+    assert len(windows) == 1
+    assert windows[0].start_s == 0.0
+    assert windows[0].dur_s == pytest.approx(30.0)
+
+
+def test_refine_windows_adds_neighbours_of_bad_window():
+    windows = qs.plan_windows(1000.0, count=5, win_dur=60.0)
+    extra = qs.refine_windows(windows, [95.0, 95.0, 80.0, 95.0, 95.0], 1000.0)
+    assert extra
+    assert all(w.refine for w in extra)
+    assert len(extra) <= qs.MAX_REFINE_WINDOWS
+
+
+def test_refine_windows_noop_when_uniform():
+    windows = qs.plan_windows(1000.0, count=5, win_dur=60.0)
+    assert qs.refine_windows(windows, [95.0] * 5, 1000.0) == []
+
+
+def test_estimate_seconds_scales_with_scored_seconds():
+    a = qs.estimate_seconds(60.0, 1920, 1080, 30.0)
+    b = qs.estimate_seconds(600.0, 1920, 1080, 30.0)
+    assert b == pytest.approx(a * 10, rel=1e-6)
+    sampled = qs.estimate_seconds(600.0, 1920, 1080, 30.0, scored_seconds=60.0)
+    assert sampled == pytest.approx(a, rel=1e-6)
+
+
+def test_fmt_duration():
+    assert qs.fmt_duration(45) == "45 秒"
+    assert qs.fmt_duration(200) == "3 分 20 秒"
+    assert qs.fmt_duration(3900) == "1 小时 5 分"
+
+
+def test_plan_persistence_roundtrip(tmp_path):
+    windows = qs.plan_windows(1000.0, 5, 60.0)
+    inputs = qs.inputs_fingerprint([str(tmp_path)])
+    qs.save_plan(tmp_path, {"inputs": inputs, "n_subsample": 5,
+                            "model": quality.DEFAULT_MODEL,
+                            "windows": [w.to_dict() for w in windows]})
+    saved = qs.load_plan(tmp_path)
+    assert qs.plan_matches(saved, inputs=inputs, n_subsample=5,
+                           model=quality.DEFAULT_MODEL, windows=windows)
+    assert not qs.plan_matches(saved, inputs=inputs, n_subsample=9,
+                               model=quality.DEFAULT_MODEL, windows=windows)
+
+
+def test_window_meta_roundtrip(tmp_path):
+    qs.save_window_meta(tmp_path, 3, {"verdict": "ok", "start_s": 12.0})
+    assert qs.load_window_meta(tmp_path, 3)["verdict"] == "ok"
+    assert qs.load_window_meta(tmp_path, 4) is None
+
+
+# ============================================================ 窗口命令与解析
+def test_window_commands_seek_both_inputs_and_limit_duration():
+    cmd = quality.build_window_vmaf_command("d.mp4", "r.mp4", 120.0, 60.0,
+                                            "win_0.json")
+    seeks = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-ss"]
+    assert seeks == ["120.000", "120.000"]
+    assert cmd[cmd.index("-t") + 1] == "60.000"
+    assert "log_path=win_0.json" in cmd[cmd.index("-lavfi") + 1]
+    assert "framestep" not in " ".join(cmd)
+
+
+def test_window_pts_command_uses_read_intervals_with_margin():
+    cmd = quality.build_window_pts_command("r.mp4", 100.0, 60.0)
+    intervals = cmd[cmd.index("-read_intervals") + 1]
+    assert intervals.endswith("%+97.000")     # 60 + 12 + 25
+
+
+def test_parse_window_pts_filters_by_absolute_time():
+    text = json.dumps({"packets": [{"pts_time": "95.0"}, {"pts_time": "100.0"},
+                                   {"pts_time": "110.0"},
+                                   {"pts_time": "130.0"}]})
+    pts = quality.parse_window_pts(text, 100.0, 20.0, 0.01)
+    assert pts == [100.0, 110.0]
+
+
+def test_aggregate_windows_uses_absolute_time(tmp_path):
+    """窗口内 frameNum 是局部序号，聚合时必须加上窗口起点。"""
+    vmaf_path = tmp_path / "win_1.json"
+    vmaf_path.write_text(json.dumps({
+        "version": "v1",
+        "frames": [{"frameNum": 0, "metrics": {"vmaf": 90.0}},
+                   {"frameNum": 30, "metrics": {"vmaf": 70.0}}],
+        "pooled_metrics": {"vmaf": {"mean": 80.0, "min": 70.0, "max": 90.0}},
+    }), encoding="utf-8")
+    win = WindowResult(index=1, start_s=100.0, dur_s=10.0, verdict="ok",
+                       raw_vmaf_path=str(vmaf_path),
+                       vmaf=VmafSummary(model="m", n_subsample=5,
+                                        frames_scored=2, mean=80.0))
+    vmaf, ssim, worst = quality.aggregate_windows([win], 30.0,
+                                                  n_subsample=5, model="m")
+    assert vmaf.mean == pytest.approx(80.0)
+    assert vmaf.minimum == pytest.approx(70.0)
+    assert worst[0].time_s == pytest.approx(101.0)     # 100 + 30/30
+    assert ssim is None
+
+
+# ============================================================ 抽样端到端
+def test_end_to_end_sampled_mode(clips, tmp_path):
+    result = quality.analyze(clips["long_dist"], clips["long_ref"], tmp_path,
+                             mode="sampled", window_count=2, window_dur=5.0)
+    assert result.ok is True
+    assert result.sampling["mode"] == "sampled"
+    assert len(result.windows) == 2
+    assert result.sampling["coverage"] < 1.0
+    text = quality.render_report(result)
+    assert "抽样" in text and "窗口明细" in text
+
+
+def test_end_to_end_resume_reuses_finished_windows(clips, tmp_path):
+    first = quality.analyze(clips["long_dist"], clips["long_ref"], tmp_path,
+                            mode="sampled", window_count=2, window_dur=5.0)
+    assert first.ok is True
+    second = quality.analyze(clips["long_dist"], clips["long_ref"], tmp_path,
+                             mode="sampled", window_count=2, window_dur=5.0,
+                             resume=True)
+    assert second.ok is True
+    assert second.sampling["resumed_windows"] == 2
+
+
+# ============================================================ 开始前预估
+def test_plan_preview_sampled(clips):
+    p = quality.plan_preview(clips["long_dist"], clips["long_ref"],
+                             mode="sampled", window_count=2, window_dur=5.0)
+    assert p["ok"] is True
+    assert p["sampled"] is True
+    assert p["windows"] == 2
+    assert p["coverage"] < 1.0
+    assert p["estimate_s"] > 0
+
+
+def test_plan_preview_full_and_missing_file(clips):
+    p = quality.plan_preview(clips["dist"], clips["ref"], mode="full")
+    assert p["ok"] is True
+    assert p["sampled"] is False
+    assert p["coverage"] == pytest.approx(1.0)
+    bad = quality.plan_preview("不存在的文件.mp4", clips["ref"])
+    assert bad["ok"] is False
+    assert bad["error"]
+
+
+# ============================================================ 任务与面板（离屏）
+@pytest.fixture(scope="module")
+def qt_app():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def _wait_until(pred, timeout_s: float = 300.0) -> bool:
+    import time as _t
+
+    from PySide6.QtWidgets import QApplication
+    t0 = _t.time()
+    while _t.time() - t0 < timeout_s:
+        QApplication.processEvents()
+        if pred():
+            return True
+        _t.sleep(0.05)
+    return False
+
+
+def test_worker_runs_sampled_and_emits_result(qt_app, clips, tmp_path):
+    from compressor.quality_worker import QualityWorker
+
+    w = QualityWorker()
+    box: dict = {}
+    w.finished_ok.connect(lambda r: box.setdefault("result", r))
+    w.failed.connect(lambda e: box.setdefault("error", e))
+    w.cancelled.connect(lambda: box.setdefault("cancelled", True))
+    w.start(clips["long_dist"], clips["long_ref"], tmp_path,
+            mode="sampled", window_count=2, window_dur=5.0)
+    assert _wait_until(lambda: bool(box)) is True
+    assert "error" not in box and "cancelled" not in box
+    result = box["result"]
+    assert result.ok is True
+    assert len(result.windows) == 2
+    assert result.sampling["mode"] == "sampled"
+    assert w.is_running() is False
+
+
+def test_worker_cancel_is_safe(qt_app, clips, tmp_path):
+    from compressor.quality_worker import QualityWorker
+
+    w = QualityWorker()
+    box: dict = {}
+    w.finished_ok.connect(lambda r: box.setdefault("result", r))
+    w.failed.connect(lambda e: box.setdefault("error", e))
+    w.cancelled.connect(lambda: box.setdefault("cancelled", True))
+    w.start(clips["long_dist"], clips["long_ref"], tmp_path, mode="full")
+    w.cancel()
+    assert _wait_until(lambda: bool(box), 120.0) is True
+    assert "error" not in box
+    assert "cancelled" in box or "result" in box   # 极快完成时允许已经算完
+    assert w.is_running() is False
+
+
+def test_panel_async_estimate_does_not_block(qt_app, clips, tmp_path,
+                                           monkeypatch):
+    """预估走后台线程：调用立即返回，结果稍后写进标签。"""
+    from compressor import quality_panel as qp
+
+    monkeypatch.setattr(qp, "data_dir", lambda: tmp_path)
+    panel = qp.QualityPanel()
+    try:
+        panel.set_paths(clips["long_ref"], clips["long_dist"])
+        assert panel._refresh_estimate() is None
+        assert _wait_until(lambda: panel._preview is not None, 60.0) is True
+        assert "预计耗时" in panel.lbl_estimate.text()
+    finally:
+        panel.shutdown()
+
+
+def test_panel_estimate_start_and_resume(qt_app, clips, tmp_path, monkeypatch):
+    from compressor import quality_panel as qp
+
+    monkeypatch.setattr(qp, "data_dir", lambda: tmp_path)
+    panel = qp.QualityPanel()
+    try:
+        panel.set_paths(clips["long_ref"], clips["long_dist"])
+        panel.cmb_mode.setCurrentIndex(1)          # 抽样
+        panel.sp_count.setValue(2)
+        panel.sp_dur.setValue(5)
+        preview = panel._refresh_estimate(sync=True)
+        assert preview["ok"] is True and preview["sampled"] is True
+        assert "预计耗时" in panel.lbl_estimate.text()
+
+        panel.start_analysis()
+        assert _wait_until(lambda: not panel.is_running()) is True
+        text = panel.txt_report.toPlainText()
+        assert "VMAF" in text and "窗口明细" in text
+        assert panel.btn_rerun.isEnabled() is True
+
+        first_workdir = panel._last_workdir
+        panel.rerun()                              # 重新执行 = 续跑
+        assert _wait_until(lambda: not panel.is_running()) is True
+        assert panel._last_workdir == first_workdir
+        assert "复用" in panel.txt_report.toPlainText()
+    finally:
+        panel.shutdown()

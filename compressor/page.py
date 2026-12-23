@@ -43,6 +43,7 @@ from .presets import load_presets, save_presets
 from .queue import QueueItem
 from .registry import CodecRegistry
 from .util import fmt_bitrate, fmt_clock, fmt_size, parse_bitrate
+from .quality_panel import QualityPanel
 from .worker import ProbeThread, TranscodeWorker
 from ui_kit import install_wheel_scroll_filter
 
@@ -81,6 +82,8 @@ class CompressorPage(QWidget):
         self._watchdog = QTimer(self)
         self._watchdog.setInterval(1000)
         self._watchdog.timeout.connect(self._on_watchdog)
+        # 画质分析面板：独立任务，不参与转码流程
+        self.quality_panel: QualityPanel | None = None
 
         self._build_ui()
         self._wire_change_signals()
@@ -115,6 +118,7 @@ class CompressorPage(QWidget):
         layout.addWidget(self._build_preset_box())
         layout.addWidget(self._build_command_box())
         layout.addWidget(self._build_status_box())
+        layout.addWidget(self._build_quality_box())
         layout.addWidget(self._build_log_box(), 1)
 
     def _build_file_box(self) -> QGroupBox:
@@ -518,6 +522,24 @@ class CompressorPage(QWidget):
         self.txt_log.setMaximumBlockCount(2000)
         v.addWidget(self.txt_log)
         return box
+
+    def _build_quality_box(self) -> QWidget:
+        """画质分析面板（独立任务：可单独启动/取消/重跑，失败不影响压缩）。"""
+        self.quality_panel = QualityPanel()
+        return self.quality_panel
+
+    def _sync_quality_paths(self, ref: str | None = None,
+                            dist: str | None = None):
+        """把当前输入/输出（或指定的一对）同步给画质分析面板。"""
+        try:
+            panel = self.quality_panel
+            if panel is None:
+                return
+            panel.set_paths(
+                ref if ref is not None else self.ed_input.text().strip(),
+                dist if dist is not None else self.ed_output.text().strip())
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("_sync_quality_paths", e)
 
     def _wire_change_signals(self):
         """任何参数变化都刷新命令预览。"""
@@ -1579,6 +1601,8 @@ class CompressorPage(QWidget):
                 self._watchdog.stop()
             self.btn_run.setText("取消" if running else "开始压片")
             skip = {self.txt_log, self.txt_cmd, self.btn_run}
+            if self.quality_panel is not None:
+                skip |= self.quality_panel.protected_widgets()
             for w in self.findChildren(QComboBox) + \
                     self.findChildren(QLineEdit) + \
                     self.findChildren(QSpinBox) + \
@@ -1672,6 +1696,7 @@ class CompressorPage(QWidget):
                 if it is not None:
                     it.status = "done"
                     it.out_size = out_size
+                    self._sync_quality_paths(it.input, it.output)
                     self.batch_n_done += 1
                     self.batch_total_in += it.in_size
                     self.batch_total_out += out_size
@@ -1724,6 +1749,7 @@ class CompressorPage(QWidget):
                 self._set_running(False)
             except Exception as e:  # noqa: BLE001
                 self._report_ui_error("on_finished_ok/_set_running", e)
+        self._sync_quality_paths()
         QMessageBox.information(
             self, "编码完成",
             f"编码完成。\n\n输入：{fmt_size(in_size)}\n"
@@ -1813,6 +1839,8 @@ class CompressorPage(QWidget):
             self.batch_stop = True
             if self.worker.is_running():
                 self.worker.cancel()
+            if self.quality_panel is not None:
+                self.quality_panel.shutdown()
             self._wait_for_probe_threads()
         except Exception:  # noqa: BLE001
             pass
@@ -1830,14 +1858,19 @@ class CompressorPage(QWidget):
             self._add_to_queue(paths)
 
     def is_busy(self) -> bool:
-        """是否有正在进行的转码（单任务或批量队列）。"""
-        return bool(self.worker.is_running() or self.batch_active)
+        """是否有正在进行的转码（单任务或批量队列）或画质分析。"""
+        quality_busy = bool(self.quality_panel is not None
+                            and self.quality_panel.is_running())
+        return bool(self.worker.is_running() or self.batch_active
+                    or quality_busy)
 
     def stop_all(self):
-        """停止当前任务与批量队列（宿主退出前调用）。"""
+        """停止当前任务、批量队列与画质分析（宿主退出前调用）。"""
         try:
             self.batch_stop = True
             self.worker.cancel()
+            if self.quality_panel is not None:
+                self.quality_panel.shutdown()
         except Exception:  # noqa: BLE001
             pass
         self._wait_for_probe_threads()
