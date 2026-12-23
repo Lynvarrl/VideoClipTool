@@ -80,6 +80,9 @@ class ExportWorker(QThread):
             "concat": "拼接输出",
             "verify": "校验结果",
         }
+        if project is not None and len(project.clips) == 1:
+            stage_names["cut"] = "截取片段"
+            stage_names["concat"] = "写出输出"
 
         last_emit = {"t": 0.0}
 

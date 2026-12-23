@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (
 
 from compressor.page import CompressorPage
 from compressor.tools import missing_tools
+from timeline import RangeTimeline
 from ui_kit import (
     CollapsibleSection,
     NavBar,
@@ -106,14 +107,16 @@ MAX_QTIME_MS = 24 * 3600_000 - 1
 # 视为“未自定义”的默认输出文件名
 DEFAULT_OUTPUT_NAME = "output.mp4"
 OUTPUT_SUFFIX = "_拼接"
+SINGLE_OUTPUT_SUFFIX = "_截取"
 
 # 预览区的秒步进：常规 1 秒，按住 Shift 放大 10 倍（长视频里定位更快）
 STEP_SEC_MS = 1000
 STEP_SEC_FAST_MS = 10_000
 
-# 剪辑页的两种工作方式
-MODE_CLIP = "clip"    # 片段剪辑：预览打点、逐条添加片段
-MODE_WHOLE = "whole"  # 整片拼接：整段视频批量加入、按文件名排序后直接拼接
+# 剪辑页的三种工作方式
+MODE_CLIP = "clip"      # 片段剪辑：预览打点、逐条添加片段
+MODE_WHOLE = "whole"    # 整片拼接：整段视频批量加入、按文件名排序后直接拼接
+MODE_SINGLE = "single"  # 单片截取：时间轴直接拖出入点，不添加片段，直接导出
 CLIP_SUBTITLE = (
     "从多个源视频中选取片段、调整顺序并拼接输出。预览画面上直接打点，"
     "快速模式使用流复制，兼容模式统一重编码。"
@@ -121,6 +124,11 @@ CLIP_SUBTITLE = (
 WHOLE_SUBTITLE = (
     "把一整批视频整段加入列表，按文件名自然排序，可拖拽调整顺序。"
     "确认后直接一次流复制拼接（concat + copy），不逐个探测、不重新编码，立即可导出。"
+)
+SINGLE_SUBTITLE = (
+    "对单个视频快速截取一段：在时间轴上直接拖动入点 / 出点（无需添加片段），"
+    "设好范围后直接导出。默认快速模式流复制、不重新编码，"
+    "输出到源视频所在目录并自动在文件名后加「_截取」后缀。"
 )
 
 
@@ -268,7 +276,7 @@ class MainWindow(QMainWindow):
         # 整片拼接列表：每个视频整段作为一个片段（start=0, end=0；不探测时长）
         self._whole_clips: List[ClipItem] = []
         self._whole_custom_order = False  # 用户手动拖过/移动过顺序后，新加入的视频不再整体重排
-        self._mode = MODE_CLIP  # 剪辑页当前工作方式：片段剪辑 / 整片拼接
+        self._mode = MODE_CLIP  # 剪辑页当前工作方式：片段剪辑 / 整片拼接 / 单片截取
         self._export_worker: Optional[ExportWorker] = None
         self._exporting = False
         self._scrubbing = False  # 正在拖动预览进度条
@@ -353,6 +361,9 @@ class MainWindow(QMainWindow):
 
         self.edit_dir.textEdited.connect(self._on_output_dir_edited)
         self.edit_name.textEdited.connect(self._on_output_name_edited)
+        self.cmb_mode.currentIndexChanged.connect(
+            lambda _idx: self._refresh_summary()
+        )
 
         self._build_menu()
         self._init_window_geometry()
@@ -394,16 +405,20 @@ class MainWindow(QMainWindow):
         rule.setFrameShape(QFrame.Shape.HLine)
         root.addWidget(rule)
 
-        # 剪辑页顶部的两种工作方式：片段剪辑（打点）/ 整片拼接（批量整段）
+        # 剪辑页顶部的三种工作方式：片段剪辑（打点）/ 整片拼接（批量整段）/ 单片截取（时间轴直截）
         self.mode_bar = NavBar([
             ("片段剪辑", "从源视频里打点截取片段，逐条加入片段列表后拼接"),
             ("整片拼接", "一次批量加入整段视频，按文件名排序、拖拽调整顺序后直接拼接"),
+            ("单片截取", "对单个视频快速截取：在时间轴上拖动入点/出点，直接导出，默认不重新编码"),
         ])
         root.addWidget(self.mode_bar)
 
+        # 源视频与预览面板在「片段剪辑」和「单片截取」之间复用（同一时刻只挂在一个页面里）
+        self.source_panel = self._build_source_panel()
         self.mode_stack = QStackedWidget()
         self.mode_stack.addWidget(self._build_clip_mode())
         self.mode_stack.addWidget(self._build_whole_mode())
+        self.mode_stack.addWidget(self._build_single_mode())
         root.addWidget(self.mode_stack, 1)
 
         root.addWidget(self._build_output_group())
@@ -439,13 +454,38 @@ class MainWindow(QMainWindow):
 
         self.split_main = QSplitter(Qt.Orientation.Horizontal)
         self.split_main.setChildrenCollapsible(False)
-        self.split_main.addWidget(self._build_source_panel())
+        self.clip_source_host = QWidget()
+        clip_host_lay = QVBoxLayout(self.clip_source_host)
+        clip_host_lay.setContentsMargins(0, 0, 0, 0)
+        clip_host_lay.setSpacing(0)
+        self._install_source_panel(self.clip_source_host)
+        self.split_main.addWidget(self.clip_source_host)
         self.split_main.addWidget(self._build_clip_panel())
         self.split_main.setStretchFactor(0, 0)
         self.split_main.setStretchFactor(1, 1)
         self.split_main.setSizes([430, 720])
         root.addWidget(self.split_main, 1)
         return page
+
+    def _build_single_mode(self) -> QWidget:
+        """单片截取方式：复用源视频与预览面板（带时间轴），不显示片段列表。"""
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(9)
+        self.single_source_host = QWidget()
+        host_lay = QVBoxLayout(self.single_source_host)
+        host_lay.setContentsMargins(0, 0, 0, 0)
+        host_lay.setSpacing(0)
+        root.addWidget(self.single_source_host, 1)
+        return page
+
+    def _install_source_panel(self, host: QWidget) -> None:
+        """把共享的源视频与预览面板挂到指定页面的宿主容器里（Qt 会自动解绑旧父级）。"""
+        if self.source_panel.parentWidget() is host:
+            return
+        host.layout().addWidget(self.source_panel)
+        self.source_panel.show()
 
     def _build_whole_mode(self) -> QWidget:
         """整片拼接方式：批量加入整段视频，列表顺序即拼接顺序。"""
@@ -506,10 +546,16 @@ class MainWindow(QMainWindow):
         return page
 
     def _on_mode_changed(self, index: int) -> None:
-        """切换剪辑页的两种工作方式：片段剪辑 / 整片拼接。"""
-        self._mode = MODE_WHOLE if index == 1 else MODE_CLIP
+        """切换剪辑页的三种工作方式：片段剪辑 / 整片拼接 / 单片截取。"""
+        if index == 2:
+            self._mode = MODE_SINGLE
+        elif index == 1:
+            self._mode = MODE_WHOLE
+        else:
+            self._mode = MODE_CLIP
         self.mode_stack.setCurrentIndex(index)
         whole = self._mode == MODE_WHOLE
+        single = self._mode == MODE_SINGLE
         # 整片拼接固定为直接流复制拼接，不需要也不显示「模式」下拉
         self.lbl_mode.setVisible(not whole)
         self.cmb_mode.setVisible(not whole)
@@ -522,10 +568,52 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "整片拼接：把一批视频拖入窗口或点「批量添加视频…」，确认顺序后直接开始导出", 6000
             )
+        elif single:
+            self.lbl_subtitle.setText(SINGLE_SUBTITLE)
+            self._install_source_panel(self.single_source_host)
+            self._apply_single_mode_widgets(True)
+            path = self.cmb_source.currentData()
+            if path:
+                self._auto_fill_output(path, suffix=SINGLE_OUTPUT_SUFFIX)
+            self.statusBar().showMessage(
+                "单片截取：在时间轴上拖动入点 / 出点，设好范围后直接点「开始导出」", 8000
+            )
+            self.split_preview.apply_policy()
         else:
             self.lbl_subtitle.setText(CLIP_SUBTITLE)
+            self._install_source_panel(self.clip_source_host)
+            self._apply_single_mode_widgets(False)
+            path = self.cmb_source.currentData()
+            if path:
+                self._auto_fill_output(path, suffix=OUTPUT_SUFFIX)
+            self.split_preview.apply_policy()
         self._refresh_summary()
         self._update_export_buttons()
+
+    def _apply_single_mode_widgets(self, single: bool) -> None:
+        """单片截取与片段剪辑的控件差异：时间轴 ↔ 普通进度条、「添加片段」按钮。"""
+        self.timeline_bar.setVisible(single)
+        self.seek_bar.setVisible(not single)
+        self.btn_add_clip.setVisible(not single)
+        # 单片截取多了一条时间轴，控制区需要更多高度（预览仍保留足够空间）
+        self.split_preview.second_max_ratio = 0.68 if single else 0.58
+        if single:
+            media = self._current_media()
+            cap = min(media.duration_ms, MAX_QTIME_MS) if media else 0
+            self.timeline.set_duration(cap)
+            if media:
+                self.tl_duration.setText(media.duration_text)
+            self._sync_timeline_from_marks()
+            if not self.cmb_source.currentData():
+                self.lbl_source_info.setText(
+                    "把视频拖入窗口，或按 Ctrl+O 选择要截取的视频。"
+                )
+                self.lbl_preview.setText(
+                    "导入视频后，在时间轴上拖动入点 / 出点即可截取。"
+                )
+        elif not self.cmb_source.currentData():
+            self.lbl_source_info.setText("点击「添加视频…」或把视频拖入窗口。")
+            self.lbl_preview.setText("导入视频后可在此预览打点。")
 
     def _build_menu(self) -> None:
         menubar = self.menuBar()
@@ -726,8 +814,10 @@ class MainWindow(QMainWindow):
         self._apply_sec_step_labels()
         lay.addLayout(ctl)
 
-        # 进度条与时间码合成一行：当前时刻 — 进度 — 总时长
-        seek_row = QHBoxLayout()
+        # 进度条与时间码合成一行：当前时刻 — 进度 — 总时长（片段剪辑用）
+        self.seek_bar = QWidget()
+        seek_row = QHBoxLayout(self.seek_bar)
+        seek_row.setContentsMargins(0, 0, 0, 0)
         seek_row.setSpacing(8)
         self.lbl_current = QLabel("00:00:00.000")
         self.lbl_current.setObjectName("timecode")
@@ -743,7 +833,36 @@ class MainWindow(QMainWindow):
         seek_row.addWidget(self.lbl_current)
         seek_row.addWidget(self.scrub, 1)
         seek_row.addWidget(self.lbl_duration)
-        lay.addLayout(seek_row)
+        lay.addWidget(self.seek_bar)
+
+        # 时间轴（单片截取用）：直接在轨道上拖动入点 / 出点手柄，点击或拖动轨道定位
+        self.timeline_bar = QWidget()
+        tl_lay = QVBoxLayout(self.timeline_bar)
+        tl_lay.setContentsMargins(0, 0, 0, 0)
+        tl_lay.setSpacing(2)
+        tl_top = QHBoxLayout()
+        tl_top.setSpacing(8)
+        self.tl_current = QLabel("00:00:00.000")
+        self.tl_current.setObjectName("timecode")
+        self.tl_duration = QLabel("00:00:00.000")
+        self.tl_duration.setObjectName("timecode")
+        tl_top.addWidget(self.tl_current)
+        tl_top.addStretch(1)
+        tl_top.addWidget(self.tl_duration)
+        tl_lay.addLayout(tl_top)
+        self.timeline = RangeTimeline()
+        self.timeline.seek_requested.connect(self._on_timeline_seek)
+        self.timeline.range_changed.connect(self._on_timeline_range_changed)
+        self.timeline.drag_started.connect(self._on_timeline_drag_started)
+        tl_lay.addWidget(self.timeline)
+        self.lbl_single_hint = QLabel(
+            "拖动时间轴上的「入」「出」手柄设置截取范围；点击或拖动轨道定位播放位置。"
+        )
+        self.lbl_single_hint.setObjectName("faint")
+        self.lbl_single_hint.setWordWrap(True)
+        tl_lay.addWidget(self.lbl_single_hint)
+        self.timeline_bar.setVisible(False)
+        lay.addWidget(self.timeline_bar)
 
         # ---- 音频：音轨 / 输出设备（次要控件，默认收起；多音轨时自动展开）----
         audio_box = QWidget()
@@ -882,7 +1001,9 @@ class MainWindow(QMainWindow):
         self.lbl_mode = QLabel("模式")
         row1.addWidget(self.lbl_mode)
         self.cmb_mode = QComboBox()
-        self.cmb_mode.setToolTip("仅片段剪辑使用；整片拼接始终直接流复制拼接")
+        self.cmb_mode.setToolTip(
+            "片段剪辑与单片截取可选快速/兼容模式；整片拼接始终直接流复制拼接"
+        )
         self.cmb_mode.addItem("快速模式（流复制）", ExportMode.FAST)
         self.cmb_mode.addItem("兼容模式（重编码，边界精确）", ExportMode.COMPAT)
         self.cmb_mode.setMinimumWidth(190)
@@ -971,6 +1092,8 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
             if self._mode == MODE_WHOLE:
                 self.statusBar().showMessage("松开鼠标把视频加入整片拼接列表…")
+            elif self._mode == MODE_SINGLE:
+                self.statusBar().showMessage("松开鼠标导入要截取的视频…")
             else:
                 self.statusBar().showMessage("松开鼠标导入视频文件…")
         else:
@@ -991,6 +1114,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"已把 {len(paths)} 个视频加入整片拼接列表" + ignored, 5000
             )
+        elif self._mode == MODE_SINGLE:
+            # 单片截取：拖入的新视频直接选中，方便立刻在时间轴上截取
+            self.add_videos(paths, select_first=True)
+            self.statusBar().showMessage(
+                f"已导入 {len(paths)} 个视频，已选中第一个准备截取" + ignored, 5000
+            )
         else:
             self.add_videos(paths)
             self.statusBar().showMessage(
@@ -1005,10 +1134,12 @@ class MainWindow(QMainWindow):
         """文件菜单 / Ctrl+O：按当前剪辑方式打开对应的文件选择对话框。"""
         if self._mode == MODE_WHOLE:
             self._browse_whole_videos()
+        elif self._mode == MODE_SINGLE:
+            self._browse_videos(select_first=True)
         else:
             self._browse_videos()
 
-    def _browse_videos(self) -> None:
+    def _browse_videos(self, select_first: bool = False) -> None:
         """打开文件选择对话框，多选导入视频。"""
         start = self._last_video_dir or os.path.expanduser("~")
         paths, _ = QFileDialog.getOpenFileNames(
@@ -1019,7 +1150,7 @@ class MainWindow(QMainWindow):
         paths = [os.path.normpath(p) for p in paths]
         self._last_video_dir = os.path.dirname(paths[0])
         # 即使全部是已导入的文件，也调用以保持行为一致
-        self.add_videos(paths)
+        self.add_videos(paths, select_first=select_first)
 
     def _browse_whole_videos(self) -> None:
         """整片拼接：多选视频文件加入列表。"""
@@ -1033,7 +1164,7 @@ class MainWindow(QMainWindow):
         self._last_video_dir = os.path.dirname(paths[0])
         self.add_whole_videos(paths)
 
-    def add_videos(self, paths: List[str]) -> None:
+    def add_videos(self, paths: List[str], select_first: bool = False) -> None:
         """导入视频（供按钮与测试共用）。"""
         new_paths = []
         for path in paths:
@@ -1043,9 +1174,16 @@ class MainWindow(QMainWindow):
             self.cmb_source.addItem(f"{os.path.basename(path)}（探测中…）", path)
             new_paths.append(path)
         self._start_probe(new_paths)
+        if select_first and paths:
+            idx = self.cmb_source.findData(paths[0])
+            if idx >= 0 and idx != self.cmb_source.currentIndex():
+                self.cmb_source.setCurrentIndex(idx)
         if new_paths:
             # 输出设置始终跟随「当前源」：已有当前源时保持不动，避免和预览/导出一致性错位
-            self._auto_fill_output(self.cmb_source.currentData() or new_paths[0])
+            self._auto_fill_output(
+                self.cmb_source.currentData() or new_paths[0],
+                suffix=self._current_output_suffix(),
+            )
 
     # ---- 整片拼接：批量加入整段视频 ----
 
@@ -1139,6 +1277,10 @@ class MainWindow(QMainWindow):
         if not self._output_name_touched:
             self.edit_name.setText(DEFAULT_OUTPUT_NAME)
 
+    def _current_output_suffix(self) -> str:
+        """当前工作方式的默认文件名后缀：单片截取用 _截取，其余用 _拼接。"""
+        return SINGLE_OUTPUT_SUFFIX if self._mode == MODE_SINGLE else OUTPUT_SUFFIX
+
     def _start_probe(self, paths: List[str]) -> None:
         if not paths:
             return
@@ -1170,8 +1312,16 @@ class MainWindow(QMainWindow):
     def _on_source_changed(self, reset_marks: bool = False) -> None:
         path = self.cmb_source.currentData()
         if not path:
-            self.lbl_source_info.setText("点击「添加视频…」或把视频拖入窗口。")
-            self.lbl_preview.setText("导入视频后可在此预览打点。")
+            if self._mode == MODE_SINGLE:
+                self.lbl_source_info.setText(
+                    "把视频拖入窗口，或按 Ctrl+O 选择要截取的视频。"
+                )
+                self.lbl_preview.setText(
+                    "导入视频后，在时间轴上拖动入点 / 出点即可截取。"
+                )
+            else:
+                self.lbl_source_info.setText("点击「添加视频…」或把视频拖入窗口。")
+                self.lbl_preview.setText("导入视频后可在此预览打点。")
             self.player.stop()
             self.player.setSource(QUrl())
             self.cmb_audio_track.blockSignals(True)
@@ -1179,21 +1329,30 @@ class MainWindow(QMainWindow):
             self.cmb_audio_track.setEnabled(False)
             self.cmb_audio_track.blockSignals(False)
             self._clear_auto_output()
+            self._reset_timeline()
+            self._marks_user_set = False
             self._refresh_summary()
             return
 
+        # 切换源（reset_marks=True）先清掉上一个源的打点标记：即使新源还在探测中，
+        # 探测完成回调（reset_marks=False）也会按新源时长重新给出默认 0~时长 范围。
+        if reset_marks:
+            self._marks_user_set = False
+
         # 当前源变了：输出目录/文件名跟随新源（用户手动改过的字段保持不变）
-        self._auto_fill_output(path)
+        self._auto_fill_output(path, suffix=self._current_output_suffix())
 
         if path in self._source_errors:
             self.lbl_source_info.setText(f"探测失败：{self._source_errors[path]}")
             self.lbl_preview.setText("该文件无法识别，无法预览；仍可在确认源文件后重新导入。")
+            self._reset_timeline()
             self._refresh_summary()
             return
         media = self._sources.get(path)
         if media is None:
             self.lbl_source_info.setText("正在探测媒体信息…")
             self.lbl_preview.setText("正在准备预览…")
+            self._reset_timeline()
             self._refresh_summary()
             return
 
@@ -1232,6 +1391,12 @@ class MainWindow(QMainWindow):
             self.te_in.setTime(ms_to_qtime(min(qtime_to_ms(self.te_in.time()), cap)))
             self.te_out.setTime(ms_to_qtime(min(qtime_to_ms(self.te_out.time()), cap)))
 
+        # 时间轴与源时长、当前入点/出点同步
+        self.timeline.set_duration(cap)
+        self.tl_duration.setText(media.duration_text)
+        self._sync_timeline_from_marks()
+        self._sync_timeline_position(0)
+
         # 加载预览
         self.player.stop()
         self.cmb_audio_track.blockSignals(True)
@@ -1239,20 +1404,27 @@ class MainWindow(QMainWindow):
         self.cmb_audio_track.setEnabled(False)
         self.cmb_audio_track.blockSignals(False)
         self.player.setSource(QUrl.fromLocalFile(path))
-        self.lbl_preview.setText("预览就绪：播放或拖到目标位置后点「设为入点/出点」。")
+        if self._mode == MODE_SINGLE:
+            self.lbl_preview.setText(
+                "预览就绪：在时间轴上拖动「入」「出」手柄，或播放定位后点「设为入点/出点」。"
+            )
+        else:
+            self.lbl_preview.setText("预览就绪：播放或拖到目标位置后点「设为入点/出点」。")
         self._refresh_summary()
 
     def _remove_current_source(self) -> None:
         path = self.cmb_source.currentData()
         if not path:
             return
-        for clip in self._clips:
-            if clip.source_path == path:
-                QMessageBox.warning(
-                    self, "无法移除",
-                    "该源视频仍有片段在列表中，请先删除相关片段。",
-                )
-                return
+        # 只有片段剪辑的列表依赖源保持在列表中；单片截取不依赖片段列表
+        if self._mode == MODE_CLIP:
+            for clip in self._clips:
+                if clip.source_path == path:
+                    QMessageBox.warning(
+                        self, "无法移除",
+                        "该源视频仍有片段在列表中，请先删除相关片段。",
+                    )
+                    return
         self._sources.pop(path, None)
         self._source_errors.pop(path, None)
         # 移除当前源视为结束这一个视频的处理：输出设置回到「自动跟随」，
@@ -1330,12 +1502,17 @@ class MainWindow(QMainWindow):
 
     def _on_position_changed(self, pos: int) -> None:
         self.lbl_current.setText(format_ms_to_time(pos))
+        self._sync_timeline_position(pos)
         if not self._scrubbing:
             self.scrub.setValue(pos)
 
     def _on_duration_changed(self, dur: int) -> None:
         self.scrub.setRange(0, max(0, dur))
         self.lbl_duration.setText(format_ms_to_time(dur))
+        if dur > 0:
+            self.tl_duration.setText(format_ms_to_time(dur))
+            if self.timeline.duration_ms() <= 0:
+                self.timeline.set_duration(min(dur, MAX_QTIME_MS))
 
     def _on_scrub_pressed(self) -> None:
         self._scrubbing = True
@@ -1347,6 +1524,50 @@ class MainWindow(QMainWindow):
     def _on_scrub_released(self) -> None:
         self.player.setPosition(self.scrub.value())
         self._scrubbing = False
+
+    # ---- 时间轴（单片截取）：拖动入点/出点、点击定位 ----
+
+    def _sync_timeline_from_marks(self) -> None:
+        self.timeline.set_range(
+            qtime_to_ms(self.te_in.time()), qtime_to_ms(self.te_out.time())
+        )
+
+    def _sync_timeline_position(self, pos: int) -> None:
+        pos = max(0, int(pos))
+        self.tl_current.setText(format_ms_to_time(pos))
+        self.timeline.set_position(pos)
+
+    def _reset_timeline(self) -> None:
+        self.timeline.set_duration(0)
+        self.timeline.set_range(0, 0)
+        self.timeline.set_position(0)
+        self.tl_current.setText(format_ms_to_time(0))
+        self.tl_duration.setText(format_ms_to_time(0))
+
+    def _on_timeline_drag_started(self) -> None:
+        """开始拖动时间轴时暂停播放，避免播放位置与手柄拖动互相干扰。"""
+        try:
+            self.player.pause()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_timeline_seek(self, ms: int) -> None:
+        target = max(0, int(ms))
+        if self.player.duration() > 0:
+            target = min(target, self.player.duration())
+            self.player.pause()
+            self.player.setPosition(target)
+        self._sync_timeline_position(target)
+
+    def _on_timeline_range_changed(self, start_ms: int, end_ms: int) -> None:
+        """拖动时间轴入点/出点手柄：同步到毫秒级时间控件并刷新提示与导出按钮。"""
+        self._marks_user_set = True
+        self.timeline.set_range(start_ms, end_ms)
+        for te, ms in ((self.te_in, start_ms), (self.te_out, end_ms)):
+            te.blockSignals(True)
+            te.setTime(ms_to_qtime(ms))
+            te.blockSignals(False)
+        self._refresh_summary()
 
     def _on_player_error(self, error, message) -> None:
         if error == QMediaPlayer.Error.NoError:
@@ -1462,8 +1683,10 @@ class MainWindow(QMainWindow):
             self.sld_volume.blockSignals(False)
 
     def _on_marks_edited(self) -> None:
-        """用户手动编辑了入点/出点：此后不再被自动重置覆盖。"""
+        """用户手动编辑了入点/出点：同步时间轴，此后不再被自动重置覆盖。"""
         self._marks_user_set = True
+        self._sync_timeline_from_marks()
+        self._refresh_summary()
 
     def _set_mark_in(self, ms: Optional[int] = None) -> None:
         if ms is None:
@@ -1472,6 +1695,8 @@ class MainWindow(QMainWindow):
             ms = self.player.position()
         self._marks_user_set = True
         self.te_in.setTime(ms_to_qtime(ms))
+        self._sync_timeline_from_marks()
+        self._refresh_summary()
 
     def _set_mark_out(self, ms: Optional[int] = None) -> None:
         if ms is None:
@@ -1480,6 +1705,8 @@ class MainWindow(QMainWindow):
             ms = self.player.position()
         self._marks_user_set = True
         self.te_out.setTime(ms_to_qtime(ms))
+        self._sync_timeline_from_marks()
+        self._refresh_summary()
 
     # ------------------------------------------------------------------
     # 片段：添加 / 编辑 / 删除 / 排序
@@ -1524,6 +1751,7 @@ class MainWindow(QMainWindow):
         # 连续打点便利：添加后入点自动跳到当前出点
         self.te_in.setTime(ms_to_qtime(end))
         self._marks_user_set = True
+        self._sync_timeline_from_marks()
 
     def _insert_row(self, row: int, clip: ClipItem) -> None:
         self.table.insertRow(row)
@@ -1766,7 +1994,52 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_whole_total.setText(
                 f"视频 {n} 个 · 共 {format_file_size(self._whole_total_size())}")
+        self._update_single_hint()
         self._update_export_buttons()
+
+    def _single_ready(self) -> bool:
+        """单片截取是否具备导出条件：源可用、探测完成、入点早于出点且在源时长内。"""
+        path = self.cmb_source.currentData()
+        if not path or path in self._source_errors:
+            return False
+        media = self._sources.get(path)
+        if media is None:
+            return False
+        start = qtime_to_ms(self.te_in.time())
+        end = qtime_to_ms(self.te_out.time())
+        return 0 <= start < end <= media.duration_ms
+
+    def _update_single_hint(self) -> None:
+        """单片截取页的截取范围/时长/模式提示。"""
+        if self._mode != MODE_SINGLE:
+            return
+        path = self.cmb_source.currentData()
+        if not path:
+            self.lbl_single_hint.setText(
+                "拖动时间轴上的「入」「出」手柄设置截取范围；点击或拖动轨道定位播放位置。"
+            )
+            return
+        media = self._sources.get(path)
+        if media is None:
+            self.lbl_single_hint.setText("正在探测媒体信息，完成后即可在时间轴上截取…")
+            return
+        start = qtime_to_ms(self.te_in.time())
+        end = qtime_to_ms(self.te_out.time())
+        if start >= end:
+            self.lbl_single_hint.setText(
+                "入点必须早于出点：请拖动时间轴手柄或修改下方入点/出点时间码。"
+            )
+            return
+        mode_text = (
+            "快速模式（流复制，不重新编码）"
+            if self.cmb_mode.currentData() == ExportMode.FAST
+            else "兼容模式（重编码，边界精确）"
+        )
+        self.lbl_single_hint.setText(
+            f"截取范围 {format_ms_to_time(start)} → {format_ms_to_time(end)}"
+            f"　·　时长 {format_ms_to_time(end - start)}　·　{mode_text}"
+            "　·　拖动「入」「出」手柄可继续微调"
+        )
 
     # ------------------------------------------------------------------
     # 导出
@@ -1780,12 +2053,16 @@ class MainWindow(QMainWindow):
                   self.te_in, self.te_out, self.btn_mark_in, self.btn_mark_out,
                   self.btn_add_clip, self.video_view, self.scrub,
                   self.btn_frame_back, self.btn_sec_back, self.btn_sec_fwd,
-                  self.btn_frame_fwd, self.btn_play,
+                  self.btn_frame_fwd, self.btn_play, self.timeline,
                   self.mode_bar, self.whole_table, self.btn_whole_add,
                   self.btn_whole_delete, self.btn_whole_up, self.btn_whole_down,
                   self.btn_whole_sort, self.btn_whole_clear):
             w.setEnabled(not exporting)
-        self.btn_export.setEnabled(bool(self._active_clips()) and not exporting)
+        if self._mode == MODE_SINGLE:
+            can_export = self._single_ready()
+        else:
+            can_export = bool(self._active_clips())
+        self.btn_export.setEnabled(can_export and not exporting)
         self.btn_cancel.setEnabled(exporting)
 
     def _start_export(self) -> None:
@@ -1793,6 +2070,9 @@ class MainWindow(QMainWindow):
             return
         if self._mode == MODE_WHOLE:
             self._start_whole_export()
+            return
+        if self._mode == MODE_SINGLE:
+            self._start_single_export()
             return
         clips = self._clips
         if not clips:
@@ -1851,13 +2131,18 @@ class MainWindow(QMainWindow):
             clips=list(clips),
             output=OutputSettings(directory=directory, filename=filename, mode=mode),
         )
+        self._begin_project_export(project, overwrite, "===== 开始导出 =====")
 
+    def _begin_project_export(self, project: Project, overwrite: bool,
+                              title: str) -> None:
+        """统一启动「片段列表 → Project」的导出任务（片段剪辑与单片截取共用）。"""
         self._exporting = True
+        self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.lbl_progress.setText("0%")
         self.log_view.clear()
         self.log_section.set_expanded(True)  # 导出时确保日志可见
-        self.log_view.appendPlainText("===== 开始导出 =====")
+        self.log_view.appendPlainText(title)
         self.btn_open_folder.setEnabled(False)
         self._update_export_buttons()
         self.statusBar().showMessage("正在导出…")
@@ -1868,6 +2153,94 @@ class MainWindow(QMainWindow):
         worker.finished_export.connect(self._on_export_finished)
         self._export_worker = worker
         worker.start()
+
+    def _start_single_export(self) -> None:
+        """单片截取导出：当前源 + 当前入点/出点直接作为一个片段导出，无需添加片段。"""
+        path = self.cmb_source.currentData()
+        if not path:
+            QMessageBox.warning(self, "未选择源", "请先导入要截取的视频。")
+            return
+        if path in self._source_errors:
+            QMessageBox.warning(
+                self, "源不可用", f"该源视频探测失败：\n{self._source_errors[path]}"
+            )
+            return
+        media = self._sources.get(path)
+        if media is None:
+            QMessageBox.warning(self, "正在探测", "该源视频仍在探测中，请稍候。")
+            return
+        start = qtime_to_ms(self.te_in.time())
+        end = qtime_to_ms(self.te_out.time())
+        if start >= end:
+            QMessageBox.warning(self, "时间范围错误", "入点必须早于出点。")
+            return
+        if end > media.duration_ms:
+            QMessageBox.warning(
+                self, "超出源时长",
+                f"出点 {format_ms_to_time(end)} 超过源视频时长 {media.duration_text}。",
+            )
+            return
+
+        directory = self.edit_dir.text().strip()
+        filename = self.edit_name.text().strip()
+        if not directory or not os.path.isdir(directory):
+            QMessageBox.warning(self, "输出目录无效", "请选择有效的输出目录。")
+            return
+        if not filename:
+            QMessageBox.warning(self, "文件名无效", "请填写输出文件名。")
+            return
+        if os.path.splitext(filename)[1].lower() not in (
+                ".mp4", ".mkv", ".mov", ".avi", ".ts", ".webm", ".flv"):
+            QMessageBox.warning(
+                self, "文件名无效",
+                "文件名需包含受支持的扩展名（.mp4 / .mkv / .mov / .avi / .ts / .webm / .flv）。",
+            )
+            return
+
+        clip = ClipItem(
+            source_path=path,
+            source_name=os.path.basename(path),
+            start_ms=start,
+            end_ms=end,
+            media=media,
+        )
+        mode = self.cmb_mode.currentData()
+        if mode == ExportMode.FAST:
+            ok, reasons = validate_fast_mode([clip])
+            if not ok:
+                answer = QMessageBox.question(
+                    self, "快速模式不可行",
+                    "当前片段不满足快速模式（流复制）的条件：\n\n"
+                    + "\n".join(f"• {r}" for r in reasons)
+                    + "\n\n建议切换到兼容模式（重编码）。是否切换？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self.cmb_mode.setCurrentIndex(
+                        self.cmb_mode.findData(ExportMode.COMPAT))
+                    mode = ExportMode.COMPAT
+                else:
+                    return
+
+        output_path = os.path.join(directory, filename)
+        overwrite = False
+        if os.path.exists(output_path):
+            answer = QMessageBox.question(
+                self, "输出文件已存在",
+                f"输出文件已存在：\n{output_path}\n\n是否覆盖？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            overwrite = True
+
+        project = Project(
+            clips=[clip],
+            output=OutputSettings(directory=directory, filename=filename, mode=mode),
+        )
+        self._begin_project_export(project, overwrite, "===== 开始单片截取 =====")
 
     def _start_whole_export(self) -> None:
         """整片拼接导出：不探测、不重编码，直接 concat 清单 + 流复制一次拼完。"""
@@ -1988,7 +2361,18 @@ class MainWindow(QMainWindow):
             "添加后入点会自动跳到当前出点，方便连续打点；\n"
             "4. 双击片段行中的入点/出点可修改；用「删除/上移/下移」整理顺序；\n"
             "5. 选择输出目录与文件名，选择模式后点击「开始导出」；\n"
-            "6. 导出中可随时「取消」，临时文件会被清理。\n\n"
+            "6. 导出中可随时「取消」，临时文件会被清理。\n"
+            "7. 输出设置默认跟随当前源：切换源视频、移除当前源后或导入下一个视频时，\n"
+            "   未手动修改过的目录与文件名会自动换成新源对应的值；「移除当前源」会把\n"
+            "   输出设置恢复为自动跟随（没有剩余源时清空）。\n\n"
+            "单片截取（剪辑页顶部切到「单片截取」）：\n"
+            "• 导入/拖入一个视频（多条时在「源视频」下拉切换，拖入的新视频会自动选中）；\n"
+            "• 直接在播放时间轴上拖动橙色「入」/深色「出」手柄设置截取范围，\n"
+            "  点击或拖动轨道可定位播放位置；也可用 ◀1秒/1秒▶ 步进按钮（按住 Shift 变 10 秒）\n"
+            "  或逐帧按钮定位后点「设为入点/出点」，或直接修改下方毫秒时间码；\n"
+            "• 不需要「添加片段」：设好范围后直接点「开始导出」。默认快速模式（流复制，\n"
+            "  不重新编码），输出目录默认是源视频所在目录，文件名默认加「_截取」后缀\n"
+            "  （重名时自动追加 _2、_3）；也可自行修改目录、文件名或切到兼容模式。\n\n"
             "整片拼接（剪辑页顶部切到「整片拼接」）：\n"
             "• 点「批量添加视频…」一次选中多个视频，或把一批视频直接拖入窗口；\n"
             "• 每个视频整段作为一个片段加入列表，默认按文件名自然排序"
