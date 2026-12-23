@@ -171,12 +171,18 @@ class QualityResult:
     vmaf: VmafSummary | None = None
     ssim: SsimSummary | None = None
     worst_frames: list[WorstFrame] = field(default_factory=list)
-    low_intervals: list[dict] = field(default_factory=list)   # 阶段 1：低分区间聚合
+    # 低分区间聚合：[{start_s, end_s, frames, min, mean, below_abs}]
+    low_intervals: list[dict] = field(default_factory=list)
+    low_stats: dict = field(default_factory=dict)
 
     # 长视频抽样：窗口明细与口径（逐帧数据仍在 raw_* 文件里）
     windows: list[WindowResult] = field(default_factory=list)
     sampling: dict = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+
+    # 评价模式：strict / final_view / same_res；scaling 记录实际缩放
+    compare: str = "strict"
+    scaling: dict = field(default_factory=dict)
 
     # 收益区
     in_size: int = 0

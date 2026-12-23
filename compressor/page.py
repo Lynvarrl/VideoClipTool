@@ -84,6 +84,7 @@ class CompressorPage(QWidget):
         self._watchdog.timeout.connect(self._on_watchdog)
         # 画质分析面板：独立任务，不参与转码流程
         self.quality_panel: QualityPanel | None = None
+        self._last_done_pair: tuple[str, str] | None = None
 
         self._build_ui()
         self._wire_change_signals()
@@ -540,6 +541,19 @@ class CompressorPage(QWidget):
                 dist if dist is not None else self.ed_output.text().strip())
         except Exception as e:  # noqa: BLE001
             self._report_ui_error("_sync_quality_paths", e)
+
+    def _auto_quality_analyze(self, ref: str | None = None,
+                             dist: str | None = None):
+        """压缩完成后按面板勾选自动启动画质分析（独立任务，失败不影响压缩结果）。"""
+        try:
+            panel = self.quality_panel
+            if panel is None:
+                return
+            panel.auto_analyze(
+                ref if ref is not None else self.ed_input.text().strip(),
+                dist if dist is not None else self.ed_output.text().strip())
+        except Exception as e:  # noqa: BLE001
+            self._report_ui_error("_auto_quality_analyze", e)
 
     def _wire_change_signals(self):
         """任何参数变化都刷新命令预览。"""
@@ -1440,6 +1454,9 @@ class CompressorPage(QWidget):
             f"成功：{nd} 项\n失败：{nf} 项\n\n"
             f"总输入：{fmt_size(tin)}\n总输出：{fmt_size(tout)}\n"
             f"总压缩率：{ratio:.1f}%\n总耗时：{fmt_clock(cost)}")
+        # 批量只对最后完成的一项自动分析（其余项可手动在面板里选）
+        if reason == "completed" and self._last_done_pair is not None:
+            self._auto_quality_analyze(*self._last_done_pair)
 
     # -------------------------------------------------- 预设
     def apply_selected_preset(self):
@@ -1696,6 +1713,7 @@ class CompressorPage(QWidget):
                 if it is not None:
                     it.status = "done"
                     it.out_size = out_size
+                    self._last_done_pair = (it.input, it.output)
                     self._sync_quality_paths(it.input, it.output)
                     self.batch_n_done += 1
                     self.batch_total_in += it.in_size
@@ -1755,6 +1773,7 @@ class CompressorPage(QWidget):
             f"编码完成。\n\n输入：{fmt_size(in_size)}\n"
             f"输出：{fmt_size(out_size)}\n压缩率：{ratio:.1f}%\n"
             f"耗时：{fmt_clock(cost)}\n\n输出文件：\n{self.ed_output.text()}")
+        self._auto_quality_analyze()
 
     def on_failed(self, err: str):
         self._disarm_watchdog()

@@ -9,14 +9,15 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
 from PySide6.QtCore import (QObject, QRunnable, QThreadPool, QTimer, Signal)
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QGridLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton,
-                               QSpinBox, QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout,
+                               QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+                               QMessageBox, QPlainTextEdit, QProgressBar,
+                               QPushButton, QSpinBox, QVBoxLayout)
 
 from . import quality, runlog
 from . import quality_sampling as qs
@@ -134,9 +135,30 @@ class QualityPanel(QGroupBox):
         win.addStretch(1)
         g.addLayout(win, 2, 2)
 
+        g.addWidget(QLabel("评价模式："), 3, 0)
+        self.cmb_compare = QComboBox()
+        for key in quality.COMPARE_MODES:
+            self.cmb_compare.addItem(quality.COMPARE_LABELS[key], key)
+        self.cmb_compare.setToolTip(
+            "严格模式要求两侧分辨率一致；分辨率不同时可改用缩放评价，"
+            "但分数不可与严格模式混用")
+        self.cmb_compare.currentIndexChanged.connect(self._on_params_changed)
+        g.addWidget(self.cmb_compare, 3, 1, 1, 2)
+
+        opts = QHBoxLayout()
+        self.chk_auto = QCheckBox("压缩完成后自动分析")
+        self.chk_auto.setToolTip("压缩任务结束后自动启动一次画质分析（独立任务，可取消）")
+        opts.addWidget(self.chk_auto)
+        self.chk_beside = QCheckBox("报告另存到成片旁边")
+        self.chk_beside.setChecked(True)
+        self.chk_beside.setToolTip("在成片同目录写一份 <成片名>.quality.txt")
+        opts.addWidget(self.chk_beside)
+        opts.addStretch(1)
+        g.addLayout(opts, 4, 0, 1, 3)
+
         self.lbl_estimate = QLabel("预计耗时：选择两个文件后显示")
         self.lbl_estimate.setWordWrap(True)
-        g.addWidget(self.lbl_estimate, 3, 0, 1, 3)
+        g.addWidget(self.lbl_estimate, 5, 0, 1, 3)
         g.setColumnStretch(1, 1)
         v.addLayout(g)
 
@@ -172,7 +194,8 @@ class QualityPanel(QGroupBox):
                 self.btn_browse_dist, self.btn_start, self.btn_cancel,
                 self.btn_rerun, self.progress, self.lbl_state,
                 self.txt_report, self.cmb_mode, self.sp_count, self.sp_dur,
-                self.lbl_estimate}
+                self.lbl_estimate, self.cmb_compare, self.chk_auto,
+                self.chk_beside}
 
     # -------------------------------------------------- 路径与预估
     def set_paths(self, ref: str, dist: str) -> None:
@@ -201,6 +224,10 @@ class QualityPanel(QGroupBox):
         idx = max(0, min(self.cmb_mode.currentIndex(), len(_MODE_ITEMS) - 1))
         return _MODE_ITEMS[idx][1]
 
+    def _compare_key(self) -> str:
+        key = self.cmb_compare.currentData()
+        return key if key in quality.COMPARE_MODES else quality.COMPARE_STRICT
+
     def _on_inputs_changed(self, *_):
         self._preview = None
         self.lbl_estimate.setText("预计耗时：选择两个文件后显示")
@@ -225,6 +252,7 @@ class QualityPanel(QGroupBox):
             return self._preview
 
         kwargs = {"dist_path": dist, "ref_path": ref, "mode": self._mode_key(),
+                  "compare": self._compare_key(),
                   "window_count": self.sp_count.value(),
                   "window_dur": float(self.sp_dur.value())}
         if sync:
@@ -312,6 +340,7 @@ class QualityPanel(QGroupBox):
         try:
             self.worker.start(dist, ref, workdir,
                               mode=self._mode_key(),
+                              compare=self._compare_key(),
                               window_count=self.sp_count.value(),
                               window_dur=float(self.sp_dur.value()),
                               resume=resume)
@@ -334,6 +363,63 @@ class QualityPanel(QGroupBox):
         self.ed_ref.setText(ref)
         self.ed_dist.setText(dist)
         self._start(resume=True)
+
+    def auto_analyze(self, ref: str, dist: str) -> bool:
+        """压缩完成后由宿主页调用：勾选「自动分析」时启动一次独立分析。
+
+        不改动压缩任务状态；已有分析在跑或文件不存在时直接跳过。
+        """
+        if not self.chk_auto.isChecked():
+            return False
+        if self.worker.is_running():
+            runlog.log("quality", "自动分析跳过：已有分析在运行")
+            return False
+        if (not ref or not dist or not Path(ref).is_file()
+                or not Path(dist).is_file()):
+            runlog.log("quality",
+                       f"自动分析跳过：文件不存在 ref={ref} dist={dist}")
+            return False
+        self.ed_ref.setText(str(ref))
+        self.ed_dist.setText(str(dist))
+        self._preview = None
+        self._start(resume=False)
+        return True
+
+    def _persist_report(self, result) -> list[str]:
+        """把报告落盘：分析目录写 report.txt / report.json，可选另存到成片旁。"""
+        written: list[str] = []
+        try:
+            text = quality.render_report(result)
+        except Exception as e:  # noqa: BLE001
+            runlog.log("quality", f"渲染报告失败：{e}")
+            return written
+
+        workdir = getattr(result, "workdir", "") or ""
+        if workdir:
+            try:
+                wd = Path(workdir)
+                wd.mkdir(parents=True, exist_ok=True)
+                (wd / "report.txt").write_text(text, encoding="utf-8")
+                written.append(str(wd / "report.txt"))
+                (wd / "report.json").write_text(
+                    json.dumps(quality.result_to_dict(result),
+                               ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+                written.append(str(wd / "report.json"))
+            except (OSError, TypeError, ValueError) as e:
+                runlog.log("quality", f"写入报告失败：{e}")
+
+        if self.chk_beside.isChecked():
+            dist = self.ed_dist.text().strip()
+            if dist:
+                try:
+                    p = Path(dist)
+                    target = p.with_name(p.stem + ".quality.txt")
+                    target.write_text(text, encoding="utf-8")
+                    written.append(str(target))
+                except OSError as e:
+                    runlog.log("quality", f"另存报告失败：{e}")
+        return written
 
     def shutdown(self) -> None:
         """宿主退出前调用：取消进行中的分析（不影响压缩任务）。"""
@@ -367,7 +453,11 @@ class QualityPanel(QGroupBox):
             self.lbl_state.setText("不可比，未出分")
         else:
             self.lbl_state.setText("已结束")
-        self.txt_report.setPlainText(quality.render_report(result))
+        written = self._persist_report(result)
+        text = quality.render_report(result)
+        if written:
+            text += "\n\n报告已写入：\n" + "\n".join(f"  {p}" for p in written)
+        self.txt_report.setPlainText(text)
         self._restore_estimate()
         self._sync_buttons()
 
@@ -398,7 +488,7 @@ class QualityPanel(QGroupBox):
         self.btn_start.setEnabled(not running and has_paths)
         self.btn_cancel.setEnabled(running)
         self.btn_rerun.setEnabled(not running and self._last_args is not None)
-        for w in (self.cmb_mode, self.sp_count, self.sp_dur,
+        for w in (self.cmb_mode, self.cmb_compare, self.sp_count, self.sp_dur,
                   self.ed_ref, self.ed_dist, self.btn_browse_ref,
-                  self.btn_browse_dist):
+                  self.btn_browse_dist, self.chk_auto, self.chk_beside):
             w.setEnabled(not running)

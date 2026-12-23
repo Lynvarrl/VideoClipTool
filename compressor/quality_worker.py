@@ -57,6 +57,7 @@ class QualityWorker(QObject):
               n_subsample: int = quality.DEFAULT_N_SUBSAMPLE,
               model: str = quality.DEFAULT_MODEL, *,
               mode: str = "auto",
+              compare: str = quality.COMPARE_STRICT,
               window_count: int = qs.DEFAULT_WINDOW_COUNT,
               window_dur: float = qs.DEFAULT_WINDOW_DUR,
               resume: bool = False,
@@ -81,6 +82,7 @@ class QualityWorker(QObject):
             self._pipe = quality.QualityPipeline(
                 dist_path, ref_path, workdir,
                 n_subsample=n_subsample, model=model, mode=mode,
+                compare=compare,
                 window_count=window_count, window_dur=window_dur,
                 resume=resume, allow_unmatched=allow_unmatched,
                 on_progress=self._on_pipeline)
@@ -91,7 +93,8 @@ class QualityWorker(QObject):
         self._result = self._pipe.result
         runlog.log("quality",
                    f"开始分析：dist={dist_path} ref={ref_path} "
-                   f"workdir={workdir} mode={mode} resume={resume}")
+                   f"workdir={workdir} mode={mode} compare={compare} "
+                   f"resume={resume}")
         if self._pipe.done:
             # 预检在构建期就结束（拒绝 / 失败）
             self._finish_from_pipeline()

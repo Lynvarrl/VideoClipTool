@@ -12,6 +12,7 @@ import dataclasses
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -342,9 +343,14 @@ def clips(tmp_path_factory):
           "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"], long_ref)
     _gen(["-i", str(long_ref), "-c:v", "libx264", "-crf", "32",
           "-pix_fmt", "yuv420p"], long_dist)
+    # 分辨率不同（宽高比一致）的成片：用于缩放评价
+    scaled = d / "long_dist_scaled.mp4"
+    _gen(["-i", str(long_ref), "-vf", "scale=640:360", "-c:v", "libx264",
+          "-crf", "30", "-pix_fmt", "yuv420p"], scaled)
     return {"ref": str(ref), "dist": str(dist), "shift": str(shift),
             "fps24": str(fps24), "short": str(short),
-            "long_ref": str(long_ref), "long_dist": str(long_dist)}
+            "long_ref": str(long_ref), "long_dist": str(long_dist),
+            "scaled": str(scaled)}
 
 
 def test_end_to_end_strict_mode(clips, tmp_path):
@@ -558,12 +564,14 @@ def test_aggregate_windows_uses_absolute_time(tmp_path):
                        raw_vmaf_path=str(vmaf_path),
                        vmaf=VmafSummary(model="m", n_subsample=5,
                                         frames_scored=2, mean=80.0))
-    vmaf, ssim, worst = quality.aggregate_windows([win], 30.0,
-                                                  n_subsample=5, model="m")
+    vmaf, ssim, worst, low, stats = quality.aggregate_windows(
+        [win], 30.0, n_subsample=5, model="m")
     assert vmaf.mean == pytest.approx(80.0)
     assert vmaf.minimum == pytest.approx(70.0)
     assert worst[0].time_s == pytest.approx(101.0)     # 100 + 30/30
     assert ssim is None
+    assert stats["total_frames"] == 2
+    assert len(low) == 1 and low[0]["min"] == pytest.approx(70.0)
 
 
 # ============================================================ 抽样端到端
@@ -706,5 +714,198 @@ def test_panel_estimate_start_and_resume(qt_app, clips, tmp_path, monkeypatch):
         assert _wait_until(lambda: not panel.is_running()) is True
         assert panel._last_workdir == first_workdir
         assert "复用" in panel.txt_report.toPlainText()
+    finally:
+        panel.shutdown()
+
+
+# ============================================================ 缩放评价（批次 2）
+def test_plan_scale_directions():
+    ref = _spec(width=1920, height=1080)
+    dist = _spec(width=1280, height=720)
+    assert quality.plan_scale(quality.COMPARE_STRICT, ref, dist) is None
+    up = quality.plan_scale(quality.COMPARE_FINAL_VIEW, ref, dist)
+    assert up["side"] == "dist"
+    assert (up["width"], up["height"]) == (1920, 1080)
+    down = quality.plan_scale(quality.COMPARE_SAME_RES, ref, dist)
+    assert down["side"] == "ref"
+    assert (down["width"], down["height"]) == (1280, 720)
+    assert quality.plan_scale(quality.COMPARE_FINAL_VIEW, ref, ref) is None
+
+
+def test_pair_graph_scales_the_right_side():
+    assert quality.pair_graph("ssim=x") == "[0:v][1:v]ssim=x"
+    up = quality.pair_graph("libvmaf=x", {"side": "dist", "width": 1920,
+                                          "height": 1080, "flags": "bicubic"})
+    assert up.startswith("[0:v]scale=1920:1080:flags=bicubic[s0];[s0][1:v]")
+    down = quality.pair_graph("libvmaf=x", {"side": "ref", "width": 1280,
+                                            "height": 720, "flags": "bicubic"})
+    assert down.startswith("[1:v]scale=1280:720:flags=bicubic[s1];[0:v][s1]")
+
+
+def test_vmaf_command_with_scale_keeps_input_order():
+    cmd = quality.build_vmaf_command(
+        "d.mp4", "r.mp4",
+        scale={"side": "dist", "width": 1920, "height": 1080,
+               "flags": "bicubic"})
+    inputs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
+    assert inputs == ["d.mp4", "r.mp4"]          # 失真在前，顺序不因缩放改变
+    lavfi = cmd[cmd.index("-lavfi") + 1]
+    assert lavfi.index("[0:v]scale=1920:1080") < lavfi.index("libvmaf")
+
+
+def test_precheck_scaling_allows_resolution_but_not_aspect():
+    ref = _spec(width=1920, height=1080)
+    dist = _spec(width=1280, height=720)
+    strict = quality.evaluate_precheck(ref, dist, _pts(), _pts(),
+                                       probe=_pass_probe())
+    assert strict.ok is False and strict.code == "resolution"
+
+    fv = quality.evaluate_precheck(ref, dist, _pts(), _pts(),
+                                   probe=_pass_probe(),
+                                   compare=quality.COMPARE_FINAL_VIEW)
+    assert fv.ok is True and fv.mode == quality.COMPARE_FINAL_VIEW
+    assert any("缩放评价" in n for n in fv.notes)
+
+    stretched = _spec(width=1000, height=720)     # 宽高比被改
+    bad = quality.evaluate_precheck(ref, stretched, _pts(), _pts(),
+                                    probe=_pass_probe(),
+                                    compare=quality.COMPARE_FINAL_VIEW)
+    assert bad.ok is False and bad.code == "resolution"
+
+
+def test_end_to_end_scaling_and_strict_rejection(clips, tmp_path):
+    """分辨率不同的成片：严格模式拒绝，缩放评价放行并写明缩放。"""
+    strict = quality.analyze(clips["scaled"], clips["long_ref"],
+                             tmp_path / "strict", mode="full")
+    assert strict.ok is False
+    assert strict.precheck.code == "resolution"
+
+    result = quality.analyze(clips["scaled"], clips["long_ref"],
+                             tmp_path / "scaled", mode="sampled",
+                             window_count=1, window_dur=5.0,
+                             compare=quality.COMPARE_FINAL_VIEW)
+    assert result.ok is True
+    assert result.compare == quality.COMPARE_FINAL_VIEW
+    assert result.scaling["side"] == "dist"
+    text = quality.render_report(result)
+    assert "缩放" in text and "不可与严格模式" in text
+
+
+# ============================================================ 低分区间（批次 2）
+def test_low_threshold_is_median_minus_margin():
+    values = [90.0, 92.0, 94.0, 96.0, 98.0]
+    assert quality.low_threshold(values) == pytest.approx(
+        94.0 - quality.LOW_MARGIN)
+
+
+def test_aggregate_low_ranges_merges_and_breaks():
+    frames = [(0.0, 95.0), (0.1, 95.0), (0.2, 70.0), (0.3, 72.0),
+              (0.4, 95.0), (5.0, 60.0)]
+    ranges = quality.aggregate_low_ranges(frames, 90.0, gap_s=0.5)
+    assert len(ranges) == 2
+    assert ranges[0]["start_s"] == pytest.approx(0.2)
+    assert ranges[0]["end_s"] == pytest.approx(0.3)
+    assert ranges[0]["frames"] == 2
+    assert ranges[0]["min"] == pytest.approx(70.0)
+    assert ranges[0]["below_abs"] is True
+    assert ranges[1]["start_s"] == pytest.approx(5.0)
+    assert ranges[1]["frames"] == 1
+
+
+def test_aggregate_low_ranges_empty_when_all_above():
+    assert quality.aggregate_low_ranges([(0.0, 95.0), (0.1, 96.0)], 90.0) == []
+
+
+def test_end_to_end_low_intervals_and_json(clips, tmp_path):
+    result = quality.analyze(clips["long_dist"], clips["long_ref"], tmp_path,
+                             mode="sampled", window_count=1, window_dur=5.0)
+    assert result.ok is True
+    assert result.low_stats["total_frames"] > 0
+    assert "低分区间" in quality.render_report(result)
+    data = quality.result_to_dict(result)
+    json.dumps(data, ensure_ascii=False)          # 必须可 JSON 序列化
+    assert data["compare"] == quality.COMPARE_STRICT
+    assert "low_stats" in data
+
+
+# ============================================================ 自动分析与报告落盘（批次 2）
+@pytest.fixture
+def no_modal(monkeypatch):
+    """offscreen 下模态对话框会永久阻塞，全部替换为不阻塞实现。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(
+        lambda *a, **k: QMessageBox.StandardButton.Yes))
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(
+        lambda *a, **k: QMessageBox.StandardButton.Ok))
+
+
+def test_panel_persists_report_and_beside_file(qt_app, clips, tmp_path,
+                                               monkeypatch, no_modal):
+    from compressor import quality_panel as qp
+
+    monkeypatch.setattr(qp, "data_dir", lambda: tmp_path)
+    panel = qp.QualityPanel()
+    try:
+        panel.set_paths(clips["long_ref"], clips["long_dist"])
+        panel.cmb_mode.setCurrentIndex(1)          # 抽样
+        panel.sp_count.setValue(1)
+        panel.sp_dur.setValue(5)
+        panel.start_analysis()
+        assert _wait_until(lambda: not panel.is_running()) is True
+
+        wd = panel._last_workdir
+        assert (wd / "report.txt").is_file()
+        assert (wd / "report.json").is_file()
+        data = json.loads((wd / "report.json").read_text(encoding="utf-8"))
+        assert data["compare"] == quality.COMPARE_STRICT
+        assert "低分区间" in (wd / "report.txt").read_text(encoding="utf-8")
+
+        dist = Path(clips["long_dist"])
+        beside = dist.with_name(dist.stem + ".quality.txt")
+        assert beside.is_file()
+    finally:
+        panel.shutdown()
+
+
+def test_panel_auto_analyze_respects_checkbox(qt_app, clips, tmp_path,
+                                              monkeypatch, no_modal):
+    from compressor import quality_panel as qp
+
+    monkeypatch.setattr(qp, "data_dir", lambda: tmp_path)
+    panel = qp.QualityPanel()
+    try:
+        panel.cmb_mode.setCurrentIndex(1)          # 抽样，避免全量确认框
+        panel.sp_count.setValue(1)
+        panel.sp_dur.setValue(5)
+        assert panel.auto_analyze(clips["long_ref"],
+                                  clips["long_dist"]) is False   # 未勾选
+        panel.chk_auto.setChecked(True)
+        assert panel.auto_analyze("不存在的文件.mp4",
+                                  clips["long_dist"]) is False
+        assert panel.auto_analyze(clips["long_ref"],
+                                  clips["long_dist"]) is True
+        assert _wait_until(lambda: not panel.is_running()) is True
+        assert "VMAF" in panel.txt_report.toPlainText()
+    finally:
+        panel.shutdown()
+
+
+def test_panel_full_mode_requires_confirmation(qt_app, clips, tmp_path,
+                                               monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from compressor import quality_panel as qp
+
+    monkeypatch.setattr(qp, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(
+        lambda *a, **k: QMessageBox.StandardButton.No))
+    panel = qp.QualityPanel()
+    try:
+        panel.set_paths(clips["long_ref"], clips["long_dist"])
+        panel.cmb_mode.setCurrentIndex(2)          # 全量
+        panel.start_analysis()
+        assert panel.is_running() is False
+        assert "未确认" in panel.lbl_state.text()
     finally:
         panel.shutdown()

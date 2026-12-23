@@ -42,6 +42,24 @@ DEFAULT_MODEL = "version=vmaf_v0.6.1"
 DEFAULT_N_SUBSAMPLE = 5
 WORST_FRAME_COUNT = 5
 
+# 评价模式（分辨率不同怎么办）
+COMPARE_STRICT = "strict"
+COMPARE_FINAL_VIEW = "final_view"
+COMPARE_SAME_RES = "same_res"
+COMPARE_MODES = (COMPARE_STRICT, COMPARE_FINAL_VIEW, COMPARE_SAME_RES)
+COMPARE_LABELS = {
+    COMPARE_STRICT: "严格模式（同分辨率）",
+    COMPARE_FINAL_VIEW: "最终观看质量（成片上采样到原始分辨率）",
+    COMPARE_SAME_RES: "同分辨率编码质量（原始下采样到成片分辨率）",
+}
+SCALE_FLAGS = "bicubic"
+ASPECT_TOLERANCE = 0.01     # 宽高比差异超过 1% 视为不可比（拉伸会引入无意义损失）
+
+# 低分区间聚合
+LOW_MARGIN = 3.0            # 低于本片中位数这么多分才算「相对偏低」
+ABS_LOW_VMAF = 80.0         # 绝对偏低阈值（仅作标注，不参与区间划分）
+LOW_RANGE_MAX = 10          # 报告最多列出的区间数
+
 # L3 探针
 PROBE_FRACTIONS = (0.1, 0.3, 0.5, 0.7, 0.9)
 PROBE_MARGIN = 0.02        # 探针中位数 − 错位基线中位数 的最小可接受差
@@ -139,6 +157,52 @@ def libvmaf_available() -> bool:
     return _LIBVMAF
 
 
+# ---------------------------------------------------------------- 缩放评价
+def _aspect_ok(ref: VideoSpec, dist: VideoSpec) -> bool:
+    """两侧宽高比是否一致（差异 ≤ 1%）。拉伸会引入与压缩无关的损失，必须拒绝。"""
+    if not (ref.width and ref.height and dist.width and dist.height):
+        return False
+    a = ref.width / ref.height
+    b = dist.width / dist.height
+    return abs(a - b) <= ASPECT_TOLERANCE * max(a, b)
+
+
+def plan_scale(compare: str, ref: VideoSpec, dist: VideoSpec) -> dict | None:
+    """缩放评价要插入的缩放；严格模式或两侧分辨率一致时返回 None。
+
+    * `final_view`：把**成片**上采样到参考分辨率——观众实际看到的画面。
+    * `same_res` ：把**参考**下采样到成片分辨率——只评价编码损失，不含放大损失。
+
+    返回 ``{"side": "dist"|"ref", "width", "height", "flags", "from", "to"}``。
+    """
+    if compare not in (COMPARE_FINAL_VIEW, COMPARE_SAME_RES):
+        return None
+    if (ref.width, ref.height) == (dist.width, dist.height):
+        return None
+    if compare == COMPARE_FINAL_VIEW:
+        return {"side": "dist", "width": ref.width, "height": ref.height,
+                "flags": SCALE_FLAGS,
+                "from": f"{dist.width}×{dist.height}",
+                "to": f"{ref.width}×{ref.height}"}
+    return {"side": "ref", "width": dist.width, "height": dist.height,
+            "flags": SCALE_FLAGS,
+            "from": f"{ref.width}×{ref.height}",
+            "to": f"{dist.width}×{dist.height}"}
+
+
+def pair_graph(main: str, scale: dict | None = None) -> str:
+    """拼 `[0:v][1:v]<main>` 滤镜图；需要缩放时先缩放对应一侧。
+
+    顺序锁死不变：输入 0 = 失真（成片），输入 1 = 参考（原始）。
+    """
+    if not scale:
+        return f"[0:v][1:v]{main}"
+    w, h, flags = scale["width"], scale["height"], scale["flags"]
+    if scale["side"] == "dist":
+        return f"[0:v]scale={w}:{h}:flags={flags}[s0];[s0][1:v]{main}"
+    return f"[1:v]scale={w}:{h}:flags={flags}[s1];[0:v][s1]{main}"
+
+
 # ---------------------------------------------------------------- 命令构建
 def build_probe_spec_command(path: str) -> list[str]:
     """读一侧规格 + 全片逐帧 pts（`-count_packets` 不解码，但长视频要整文件读）。"""
@@ -176,19 +240,21 @@ def build_window_pts_command(path: str, start: float, dur: float) -> list[str]:
 def build_vmaf_command(dist: str, ref: str, log_name: str = "vmaf.json",
                        n_subsample: int = DEFAULT_N_SUBSAMPLE,
                        model: str = DEFAULT_MODEL,
-                       with_progress: bool = False) -> list[str]:
+                       with_progress: bool = False,
+                       scale: dict | None = None) -> list[str]:
     """全片 VMAF + PSNR 一次跑完。
 
     顺序锁死：第一个输入是失真（成片），第二个是参考（原始）。
     """
     log_name = _check_log_name(log_name)
-    lavfi = (f"[0:v][1:v]libvmaf=log_fmt=json:log_path={log_name}"
-             f":n_subsample={int(n_subsample)}:model={model}"
-             f":feature=name=psnr")
+    main = (f"libvmaf=log_fmt=json:log_path={log_name}"
+            f":n_subsample={int(n_subsample)}:model={model}"
+            f":feature=name=psnr")
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
     if with_progress:
         cmd += ["-progress", "pipe:1"]
-    cmd += ["-i", str(dist), "-i", str(ref), "-lavfi", lavfi, "-f", "null", "-"]
+    cmd += ["-i", str(dist), "-i", str(ref),
+            "-lavfi", pair_graph(main, scale), "-f", "null", "-"]
     return cmd
 
 
@@ -196,38 +262,41 @@ def build_window_vmaf_command(dist: str, ref: str, start: float, dur: float,
                               log_name: str,
                               n_subsample: int = DEFAULT_N_SUBSAMPLE,
                               model: str = DEFAULT_MODEL,
-                              with_progress: bool = False) -> list[str]:
+                              with_progress: bool = False,
+                              scale: dict | None = None) -> list[str]:
     """窗口 VMAF：两侧 accurate seek 到同一时间点，只评 `dur` 秒。"""
     log_name = _check_log_name(log_name)
-    lavfi = (f"[0:v][1:v]libvmaf=log_fmt=json:log_path={log_name}"
-             f":n_subsample={int(n_subsample)}:model={model}"
-             f":feature=name=psnr")
+    main = (f"libvmaf=log_fmt=json:log_path={log_name}"
+            f":n_subsample={int(n_subsample)}:model={model}"
+            f":feature=name=psnr")
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
     if with_progress:
         cmd += ["-progress", "pipe:1"]
     cmd += ["-ss", f"{max(0.0, float(start)):.3f}", "-i", str(dist),
             "-ss", f"{max(0.0, float(start)):.3f}", "-i", str(ref),
-            "-lavfi", lavfi, "-t", f"{max(0.0, float(dur)):.3f}",
-            "-f", "null", "-"]
+            "-lavfi", pair_graph(main, scale),
+            "-t", f"{max(0.0, float(dur)):.3f}", "-f", "null", "-"]
     return cmd
 
 
 def build_ssim_command(dist: str, ref: str, log_name: str = "ssim.log",
-                       with_progress: bool = False) -> list[str]:
+                       with_progress: bool = False,
+                       scale: dict | None = None) -> list[str]:
     """SSIM 全量（成本约为 VMAF 的 1/9，不抽样）。"""
     log_name = _check_log_name(log_name)
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
     if with_progress:
         cmd += ["-progress", "pipe:1"]
     cmd += ["-i", str(dist), "-i", str(ref),
-            "-lavfi", f"[0:v][1:v]ssim=stats_file={log_name}",
+            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale),
             "-f", "null", "-"]
     return cmd
 
 
 def build_window_ssim_command(dist: str, ref: str, start: float, dur: float,
                               log_name: str,
-                              with_progress: bool = False) -> list[str]:
+                              with_progress: bool = False,
+                              scale: dict | None = None) -> list[str]:
     """窗口 SSIM（全量逐帧，不抽样）。"""
     log_name = _check_log_name(log_name)
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
@@ -235,19 +304,20 @@ def build_window_ssim_command(dist: str, ref: str, start: float, dur: float,
         cmd += ["-progress", "pipe:1"]
     cmd += ["-ss", f"{max(0.0, float(start)):.3f}", "-i", str(dist),
             "-ss", f"{max(0.0, float(start)):.3f}", "-i", str(ref),
-            "-lavfi", f"[0:v][1:v]ssim=stats_file={log_name}",
+            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale),
             "-t", f"{max(0.0, float(dur)):.3f}", "-f", "null", "-"]
     return cmd
 
 
 def build_probe_command(dist: str, ref: str, t: float,
-                        log_name: str) -> list[str]:
+                        log_name: str,
+                        scale: dict | None = None) -> list[str]:
     """L3 探针：两边 seek 到同一时间点，各取一帧算 SSIM。"""
     log_name = _check_log_name(log_name)
     ts = f"{max(0.0, float(t)):.4f}"
     return [FFMPEG, "-hide_banner", "-nostats",
             "-ss", ts, "-i", str(dist), "-ss", ts, "-i", str(ref),
-            "-lavfi", f"[0:v][1:v]ssim=stats_file={log_name}",
+            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale),
             "-frames:v", "1", "-f", "null", "-"]
 
 
@@ -511,11 +581,14 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
                       require_probe: bool = True,
                       allow_unmatched: bool = True,
                       skip_l1: bool = False,
-                      skip_timeline: bool = False) -> PrecheckResult:
+                      skip_timeline: bool = False,
+                      compare: str = COMPARE_STRICT) -> PrecheckResult:
     """纯判定逻辑（不跑命令）：三层检查全通过才允许出分。
 
     * `allow_unmatched`：允许少量未配对帧（录制丢帧 / 补帧），超限才拒绝。
     * `skip_l1` / `skip_timeline`：流水线里分层调用时跳过已判过的层。
+    * `compare`：严格模式要求分辨率一致；缩放评价允许分辨率不同，
+      但宽高比必须一致（拉伸会引入与压缩无关的损失）。
     """
     checks: list[CheckItem] = []
     reasons: list[str] = []
@@ -532,10 +605,23 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
 
     # ---- L1 流级
     if not skip_l1:
-        res_ok = (ref.width, ref.height) == (dist.width, dist.height)
-        add("L1", "resolution", "分辨率一致", res_ok,
-            f"原始 {ref.width}×{ref.height}，成片 {dist.width}×{dist.height}"
-            + ("" if res_ok else "（阶段 0 暂不支持缩放评价）"))
+        same_res = (ref.width, ref.height) == (dist.width, dist.height)
+        if compare == COMPARE_STRICT:
+            add("L1", "resolution", "分辨率一致", same_res,
+                f"原始 {ref.width}×{ref.height}，成片 {dist.width}×{dist.height}"
+                + ("" if same_res else
+                   "（可在「评价模式」里改用缩放评价）"))
+        else:
+            ratio_ok = same_res or _aspect_ok(ref, dist)
+            add("L1", "resolution", "分辨率（缩放评价）", ratio_ok,
+                f"原始 {ref.width}×{ref.height}，成片 {dist.width}×{dist.height}"
+                + ("；两侧一致，无需缩放" if same_res else
+                   f"；按「{COMPARE_LABELS.get(compare, compare)}」缩放后评价")
+                + ("" if ratio_ok else "；宽高比不一致，拒绝出分"))
+            if not same_res and ratio_ok:
+                notes.append(
+                    f"本次为缩放评价（{COMPARE_LABELS.get(compare, compare)}），"
+                    f"分数不可与严格模式的结果直接比较")
         add("L1", "pix_fmt", "像素格式一致", ref.pix_fmt == dist.pix_fmt,
             f"原始 {ref.pix_fmt or '未知'}，成片 {dist.pix_fmt or '未知'}")
         add("L1", "fps", "帧率一致",
@@ -612,7 +698,7 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
 
     ok = all(c.ok for c in checks)
     code = next((c.name for c in checks if not c.ok), "")
-    return PrecheckResult(ok=ok, mode="strict" if ok else "rejected",
+    return PrecheckResult(ok=ok, mode=(compare if ok else "rejected"),
                           code=code, reasons=reasons, checks=checks,
                           ref=ref, dist=dist, probe=probe,
                           pairing=pairing, notes=notes)
@@ -650,6 +736,7 @@ def quick_spec(path: str) -> VideoSpec | None:
 
 
 def plan_preview(dist_path: str, ref_path: str, *, mode: str = "auto",
+                 compare: str = COMPARE_STRICT,
                  window_count: int = qs.DEFAULT_WINDOW_COUNT,
                  window_dur: float = qs.DEFAULT_WINDOW_DUR,
                  n_subsample: int = DEFAULT_N_SUBSAMPLE) -> dict:
@@ -675,10 +762,13 @@ def plan_preview(dist_path: str, ref_path: str, *, mode: str = "auto",
     else:
         windows = [qs.WindowSpec(index=0, start_s=0.0, dur_s=ref.duration)]
     scored = sum(w.dur_s for w in windows)
+    scale = plan_scale(compare, ref, dist)
     return {
         "ok": True,
         "sampled": sampled,
         "reason": reason,
+        "compare": compare,
+        "scale": (dict(scale) if scale else {}),
         "duration": ref.duration,
         "size": size,
         "windows": len(windows),
@@ -728,22 +818,90 @@ def fill_sizes(result: QualityResult, dist_path: str, ref_path: str) -> None:
         result.notes.append(f"读取文件体积失败：{e}")
 
 
+# ---------------------------------------------------------------- 低分区间
+def low_threshold(values: list[float], margin: float = LOW_MARGIN) -> float:
+    """相对偏低阈值：本片中位数 − margin。
+
+    用「相对本片」而不是固定分数，原因是不同片源的合理分数区间差别很大；
+    绝对偏低（< `ABS_LOW_VMAF`）只作为标注，不参与区间划分。
+    """
+    if not values:
+        return 0.0
+    return _median(values) - margin
+
+
+def _range_dict(items: list[tuple[float, float]]) -> dict:
+    ts = [t for t, _ in items]
+    ss = [s for _, s in items]
+    return {"start_s": min(ts), "end_s": max(ts), "frames": len(items),
+            "min": min(ss), "mean": sum(ss) / len(ss),
+            "below_abs": min(ss) < ABS_LOW_VMAF}
+
+
+def aggregate_low_ranges(frames: list[tuple[float, float]], threshold: float,
+                         *, gap_s: float | None = None) -> list[dict]:
+    """把连续低分帧合并成时间区间（纯函数）。
+
+    `frames` 为 ``[(绝对时间, 分数)]``，按时间升序；只处理低于 `threshold` 的帧。
+    相邻低分帧的时间间隔超过 `gap_s` 就断开，避免把「隔了很远的两个低分帧」
+    并成一段；`gap_s` 缺省时取 2.5×相邻评分帧间隔的中位数。
+    """
+    low = [(t, s) for t, s in frames if s < threshold]
+    if not low:
+        return []
+    if gap_s is None:
+        deltas = [b[0] - a[0] for a, b in zip(frames, frames[1:])
+                  if b[0] > a[0]]
+        med = _median(deltas) if deltas else 0.0
+        gap_s = max(0.05, med * 2.5)
+
+    ranges: list[dict] = []
+    cur = [low[0]]
+    for item in low[1:]:
+        if item[0] - cur[-1][0] <= gap_s:
+            cur.append(item)
+        else:
+            ranges.append(_range_dict(cur))
+            cur = [item]
+    ranges.append(_range_dict(cur))
+    return ranges
+
+
+def low_stats(values: list[float], ranges: list[dict],
+              threshold: float) -> dict:
+    """低分区间统计（写进报告口径区）。"""
+    return {
+        "threshold": threshold,
+        "median": (_median(values) if values else 0.0),
+        "margin": LOW_MARGIN,
+        "total_frames": len(values),
+        "low_frames": sum(1 for v in values if v < threshold),
+        "ranges": len(ranges),
+        "abs_threshold": ABS_LOW_VMAF,
+        "abs_low_frames": sum(1 for v in values if v < ABS_LOW_VMAF),
+    }
+
+
 # ---------------------------------------------------------------- 窗口聚合
 def aggregate_windows(windows: list[WindowResult], fps: float, *,
                       n_subsample: int, model: str
                       ) -> tuple[VmafSummary | None, SsimSummary | None,
-                                 list[WorstFrame]]:
+                                 list[WorstFrame], list[dict], dict]:
     """把各窗口的汇总与逐帧数据合成一次总体结论。
 
     VMAF 逐帧数据从各窗口的原始 JSON 现读现算（不常驻内存），
     时间点换算成**绝对时间**（窗口起点 + 窗口内 frameNum / fps）。
+
+    返回 ``(vmaf, ssim, worst_frames, low_intervals, low_stats)``。
+    低分区间**不跨窗口合并**——两个窗口之间没被评价的时间不能算进同一段。
     """
     scored = [w for w in windows if w.vmaf is not None and w.raw_vmaf_path]
     if not scored:
-        return None, None, []
+        return None, None, [], [], {}
 
     values: list[float] = []
     pooled: list[tuple[float, int, float]] = []
+    per_window: list[list[tuple[float, float]]] = []
     psnr_num = 0.0
     psnr_den = 0
     version = ""
@@ -752,10 +910,13 @@ def aggregate_windows(windows: list[WindowResult], fps: float, *,
             frames = load_vmaf_frames(w.raw_vmaf_path)
         except (OSError, ValueError):
             continue
+        win_frames: list[tuple[float, float]] = []
         for num, score in frames:
             values.append(score)
             abs_t = w.start_s + (num / fps if fps > 0 else 0.0)
             pooled.append((abs_t, num, score))
+            win_frames.append((abs_t, score))
+        per_window.append(win_frames)
         if w.vmaf is not None:
             version = version or w.vmaf.libvmaf_version
             if w.vmaf.psnr_y_mean is not None:
@@ -764,7 +925,7 @@ def aggregate_windows(windows: list[WindowResult], fps: float, *,
                 psnr_den += weight
 
     if not values:
-        return None, None, []
+        return None, None, [], [], {}
 
     positives = [v for v in values if v > 0]
     harmonic = (len(positives) / sum(1.0 / v for v in positives)
@@ -797,7 +958,18 @@ def aggregate_windows(windows: list[WindowResult], fps: float, *,
 
     ranked = sorted(pooled, key=lambda it: it[2])[:WORST_FRAME_COUNT]
     worst = [WorstFrame(time_s=t, frame_num=n, score=s) for t, n, s in ranked]
-    return vmaf, ssim, worst
+
+    # 低分区间：阈值取全片中位数（跨窗口统一），区间不跨窗口
+    threshold = low_threshold(values)
+    all_ranges: list[dict] = []
+    for win_frames in per_window:
+        if not win_frames:
+            continue
+        all_ranges.extend(aggregate_low_ranges(win_frames, threshold))
+    all_ranges.sort(key=lambda r: r["start_s"])
+    stats = low_stats(values, all_ranges, threshold)
+    low = all_ranges[:LOW_RANGE_MAX]
+    return vmaf, ssim, worst, low, stats
 
 
 # ---------------------------------------------------------------- 流水线
@@ -812,6 +984,7 @@ class QualityPipeline:
     def __init__(self, dist_path: str, ref_path: str, workdir: str | Path,
                  *, n_subsample: int = DEFAULT_N_SUBSAMPLE,
                  model: str = DEFAULT_MODEL, mode: str = "auto",
+                 compare: str = COMPARE_STRICT,
                  window_count: int = qs.DEFAULT_WINDOW_COUNT,
                  window_dur: float = qs.DEFAULT_WINDOW_DUR,
                  resume: bool = False, allow_unmatched: bool = True,
@@ -822,6 +995,8 @@ class QualityPipeline:
         self.n = int(n_subsample)
         self.model = model
         self.mode = mode
+        self.compare = (compare if compare in COMPARE_MODES
+                        else COMPARE_STRICT)
         self.window_count = int(window_count)
         self.window_dur = float(window_dur)
         self.resume = bool(resume)
@@ -834,7 +1009,8 @@ class QualityPipeline:
         self.error = ""
         self.result = QualityResult(ok=False, workdir=str(self.workdir),
                                     ffmpeg_version=ffmpeg_version(),
-                                    mode="rejected")
+                                    mode="rejected", compare=self.compare)
+        self._scale: dict | None = None
         self._data: dict = {}
         self._windows: list[qs.WindowSpec] = []
         self._verify: list[qs.WindowSpec] = []
@@ -930,11 +1106,16 @@ class QualityPipeline:
         pre = evaluate_precheck(ref, dist, [], [], probe=None,
                                 require_probe=False,
                                 allow_unmatched=self.allow_unmatched,
-                                skip_timeline=True)
+                                skip_timeline=True, compare=self.compare)
         if not pre.ok:
             self._reject(pre)
             return False
         self._data["l1_checks"] = pre.checks
+        self._data["l1_notes"] = list(pre.notes)
+
+        # 缩放评价：决定要缩放哪一侧、缩到多大（严格模式或分辨率一致时为 None）
+        self._scale = plan_scale(self.compare, ref, dist)
+        self.result.scaling = dict(self._scale) if self._scale else {}
 
         size = max(self.result.in_size, self.result.out_size)
         sampled, reason = qs.should_sample(ref.duration, size, self.mode)
@@ -973,10 +1154,12 @@ class QualityPipeline:
             saved = qs.load_plan(self.workdir)
             self._plan_ok = qs.plan_matches(
                 saved, inputs=self._plan_inputs, n_subsample=self.n,
-                model=self.model, windows=self._windows)
+                model=self.model, windows=self._windows, compare=self.compare)
         qs.save_plan(self.workdir, {
             "inputs": self._plan_inputs, "n_subsample": self.n,
             "model": self.model, "mode": self.result.sampling["mode"],
+            "compare": self.compare,
+            "scale": (dict(self._scale) if self._scale else {}),
             "windows": [w.to_dict() for w in self._windows],
         })
 
@@ -1007,7 +1190,7 @@ class QualityPipeline:
         pre = evaluate_precheck(ref, self._data["dist_spec"], ref_pts, pts,
                                 probe=None, require_probe=False,
                                 allow_unmatched=self.allow_unmatched,
-                                skip_l1=True)
+                                skip_l1=True, compare=self.compare)
         label = f"时间轴核对窗口 {w.start_s:.1f}s 起 {w.dur_s:.0f}s"
         if not pre.ok:
             # 报告里要能看到完整的预检明细：把 L1 的结论并回来
@@ -1042,7 +1225,7 @@ class QualityPipeline:
                 f"{len(pairings)} 个窗口共配对 {matched} 帧，未配对 {unmatched} 帧，"
                 f"最大偏差 {max_delta * 1000:.1f}ms"))
         self._data["l1l2"] = PrecheckResult(
-            ok=True, mode="strict", code="", reasons=[], checks=checks,
+            ok=True, mode=self.compare, code="", reasons=[], checks=checks,
             ref=ref, dist=dist, probe=None,
             pairing=({"matched": sum(p.get("matched", 0) for p in pairings),
                       "only_ref": sum(p.get("only_ref", 0) for p in pairings),
@@ -1050,7 +1233,9 @@ class QualityPipeline:
                       "max_delta": max((p.get("max_delta", 0.0)
                                         for p in pairings), default=0.0)}
             if pairings else {}),
-            notes=list(dict.fromkeys(self._data.get("verify_notes", []))))
+            notes=list(dict.fromkeys(
+                list(self._data.get("l1_notes", []))
+                + list(self._data.get("verify_notes", [])))))
 
         # L3 探针（绝对时间点，与窗口无关）
         times = probe_times(ref)
@@ -1061,7 +1246,8 @@ class QualityPipeline:
         for i, t in enumerate(times):
             self._append(f"内容探针 {i + 1}/{total}",
                          build_probe_command(self.dist, self.ref, t,
-                                             f"probe_{i}.log"),
+                                             f"probe_{i}.log",
+                                             scale=self._scale),
                          False,
                          lambda out, i=i: self._on_probe(f"probe_{i}.log",
                                                          "probe_scores"))
@@ -1096,7 +1282,7 @@ class QualityPipeline:
                                 probe.verdict == "pass", probe.detail))
         ok = probe.verdict == "pass"
         pre = PrecheckResult(
-            ok=ok, mode="strict" if ok else "rejected",
+            ok=ok, mode=(self.compare if ok else "rejected"),
             code="" if ok else "probe",
             reasons=[] if ok else [f"内容探针（风险探测）：{probe.detail}"],
             checks=checks, ref=ref, dist=dist, probe=probe,
@@ -1126,16 +1312,18 @@ class QualityPipeline:
             if self._full:
                 vmaf_cmd = build_vmaf_command(self.dist, self.ref, vmaf_name,
                                               self.n, self.model,
-                                              with_progress=True)
+                                              with_progress=True,
+                                              scale=self._scale)
                 ssim_cmd = build_ssim_command(self.dist, self.ref, ssim_name,
-                                              with_progress=True)
+                                              with_progress=True,
+                                              scale=self._scale)
             else:
                 vmaf_cmd = build_window_vmaf_command(
                     self.dist, self.ref, w.start_s, w.dur_s, vmaf_name,
-                    self.n, self.model, with_progress=True)
+                    self.n, self.model, with_progress=True, scale=self._scale)
                 ssim_cmd = build_window_ssim_command(
                     self.dist, self.ref, w.start_s, w.dur_s, ssim_name,
-                    with_progress=True)
+                    with_progress=True, scale=self._scale)
             title = (f"窗口 {w.index + 1}/{len(self._windows)}"
                      f"（{w.start_s:.0f}s 起 {w.dur_s:.0f}s）"
                      + ("·加密采样" if w.refine else ""))
@@ -1311,29 +1499,41 @@ class QualityPipeline:
     def _finish_ok(self) -> None:
         ref: VideoSpec = self._data["ref_spec"]
         windows = [self._results[k] for k in sorted(self._results)]
-        vmaf, ssim, worst = aggregate_windows(windows, ref.fps,
-                                              n_subsample=self.n,
-                                              model=self.model)
+        vmaf, ssim, worst, low, low_stats = aggregate_windows(
+            windows, ref.fps, n_subsample=self.n, model=self.model)
         result = self.result
         result.windows = windows
         result.vmaf = vmaf
         result.ssim = ssim
         result.worst_frames = worst
+        result.low_intervals = low
+        result.low_stats = low_stats
         result.raw_vmaf_path = next((w.raw_vmaf_path for w in windows
                                      if w.raw_vmaf_path), "")
         result.raw_ssim_path = next((w.raw_ssim_path for w in windows
                                      if w.raw_ssim_path), "")
-        result.mode = "strict"
+        result.mode = self.compare
+        result.compare = self.compare
+        result.scaling = dict(self._scale) if self._scale else {}
         result.ok = vmaf is not None
         result.sampling["resumed_windows"] = self._resumed
         result.elapsed_s = time.time() - self._t0
         if result.ok:
             result.warnings.extend(self._data.get("verify_notes", []))
+            result.warnings.extend(self._data.get("l1_notes", []))
+            if result.scaling:
+                side = ("成片上采样" if result.scaling["side"] == "dist"
+                        else "原始下采样")
+                result.warnings.append(
+                    f"本次为缩放评价：{side} {result.scaling['from']} → "
+                    f"{result.scaling['to']}（{result.scaling['flags']}），"
+                    f"分数不可与严格模式的结果直接比较")
             if self._resumed:
                 result.warnings.append(
                     f"本次续跑复用了 {self._resumed} 个已完成窗口的结果")
             runlog.log("quality",
-                       f"分析完成：mode={result.sampling.get('mode')} "
+                       f"分析完成：compare={self.compare} "
+                       f"mode={result.sampling.get('mode')} "
                        f"windows={len(windows)} vmaf_mean="
                        f"{vmaf.mean:.2f} ssim={ssim.mean_all if ssim else 0:.4f}")
         self.done = True
@@ -1367,7 +1567,7 @@ class QualityPipeline:
 def analyze(dist_path: str, ref_path: str, workdir: str | Path,
             n_subsample: int = DEFAULT_N_SUBSAMPLE,
             model: str = DEFAULT_MODEL, progress=None, *,
-            mode: str = "auto",
+            mode: str = "auto", compare: str = COMPARE_STRICT,
             window_count: int = qs.DEFAULT_WINDOW_COUNT,
             window_dur: float = qs.DEFAULT_WINDOW_DUR,
             resume: bool = False,
@@ -1386,6 +1586,7 @@ def analyze(dist_path: str, ref_path: str, workdir: str | Path,
 
     pipe = QualityPipeline(dist_path, ref_path, workdir,
                            n_subsample=n_subsample, model=model, mode=mode,
+                           compare=compare,
                            window_count=window_count, window_dur=window_dur,
                            resume=resume, allow_unmatched=allow_unmatched,
                            on_progress=_cb)
@@ -1402,6 +1603,11 @@ def analyze(dist_path: str, ref_path: str, workdir: str | Path,
         if not pipe.complete(step, out):
             break
     return pipe.result
+
+
+def result_to_dict(result: QualityResult) -> dict:
+    """结果转成可 JSON 序列化的 dict（只含汇总，用于报告落盘）。"""
+    return asdict(result)
 
 
 # ---------------------------------------------------------------- 报告
@@ -1463,6 +1669,33 @@ def render_report(result: QualityResult) -> str:
         for wf in result.worst_frames:
             lines.append(f"  {wf.time_s:8.2f}s   VMAF {wf.score:.2f}")
 
+    stats = result.low_stats or {}
+    if stats.get("total_frames"):
+        lines.append("")
+        lines.append("低分区间（损失集中的时间段）")
+        lines.append(f"  阈值            低于本片中位数 {stats.get('median', 0):.2f} "
+                     f"分 {stats.get('margin', LOW_MARGIN):.0f} 分以上"
+                     f"（即 < {stats.get('threshold', 0):.2f}）")
+        lines.append(f"  命中            {stats.get('low_frames', 0)} / "
+                     f"{stats.get('total_frames', 0)} 个评分帧，"
+                     f"合并为 {stats.get('ranges', 0)} 个区间")
+        if stats.get("abs_low_frames"):
+            lines.append(f"  绝对偏低        {stats['abs_low_frames']} 帧低于 "
+                         f"{stats.get('abs_threshold', ABS_LOW_VMAF):.0f} 分")
+        for r in result.low_intervals:
+            lines.append(
+                f"  {r['start_s']:8.2f}s – {r['end_s']:8.2f}s  "
+                f"{r['frames']:>4d} 帧  最低 {r['min']:6.2f}  "
+                f"均值 {r['mean']:6.2f}"
+                + ("  绝对偏低" if r.get("below_abs") else ""))
+        if stats.get("ranges", 0) > len(result.low_intervals):
+            lines.append(f"  ……另有 "
+                         f"{stats['ranges'] - len(result.low_intervals)} 个区间未列出")
+        if not result.low_intervals:
+            lines.append("  未发现明显偏低的时间段")
+        lines.append("  说明            时间为按帧序号换算的近似值；"
+                     "抽样模式下相邻评分帧间隔较大，区间边界偏粗")
+
     if result.windows:
         lines.append("")
         lines.append("窗口明细")
@@ -1486,7 +1719,14 @@ def render_report(result: QualityResult) -> str:
     lines.append("测量口径")
     sampling = result.sampling or {}
     mode_txt = ("抽样窗口" if sampling.get("mode") == "sampled" else "全片")
-    lines.append(f"  评价模式        严格模式 / {mode_txt}")
+    compare = result.compare or COMPARE_STRICT
+    lines.append(f"  评价模式        {COMPARE_LABELS.get(compare, compare)} / {mode_txt}")
+    if result.scaling:
+        sc = result.scaling
+        side = "成片上采样" if sc.get("side") == "dist" else "原始下采样"
+        lines.append(f"  缩放            {side} {sc.get('from', '')} → "
+                     f"{sc.get('to', '')}（{sc.get('flags', SCALE_FLAGS)}）")
+        lines.append("  说明            缩放评价的分数不可与严格模式的结果直接比较")
     if sampling.get("mode") == "sampled":
         lines.append(f"  抽样            {sampling.get('window_count', 0)} 个窗口 × "
                      f"{sampling.get('window_dur', 0):.0f}s，"

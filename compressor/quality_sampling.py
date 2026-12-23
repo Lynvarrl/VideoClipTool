@@ -208,13 +208,15 @@ def load_plan(workdir: str | Path) -> dict | None:
 
 def plan_matches(saved: dict | None, *, inputs: list[dict],
                  n_subsample: int, model: str,
-                 windows: list[WindowSpec]) -> bool:
+                 windows: list[WindowSpec], compare: str = "") -> bool:
     """判断已保存的计划是否与本次请求一致（一致才能续跑）。"""
     if not saved:
         return False
     if saved.get("n_subsample") != int(n_subsample):
         return False
     if saved.get("model") != model:
+        return False
+    if compare and saved.get("compare", "strict") != compare:
         return False
     if saved.get("inputs") != inputs:
         return False
