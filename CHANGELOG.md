@@ -19,6 +19,10 @@
 - `tests/test_quality.py` 新增 5 条（末段 pts 命令、解析与帧时间轴跨度、时长口径
   判定、末段复测触发条件、MP4→MKV 容器时长口径端到端），共 105 条；全量 443 passed。
 
+### 文档（Documentation）
+
+- 补充 MIT `LICENSE` 与 README 许可证说明（含第三方组件许可边界）。
+
 ## [0.6.0] - 2026-12-24
 
 ### 新增（Added）
