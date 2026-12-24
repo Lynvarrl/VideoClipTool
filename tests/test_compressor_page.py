@@ -9,8 +9,20 @@ import pytest
 
 from PySide6.QtWidgets import QApplication
 
+from compressor import paths as compressor_paths
+
+
+def _find_legacy_file() -> Path | None:
+    """按环境变量/同级目录约定查找旧独立压片工具（找不到则跳过等价性测试）。"""
+    for directory in compressor_paths.legacy_dir_candidates():
+        candidate = directory / "ffmpeg_compressor.py"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 # 旧的独立压片工具（存在时才做等价性对比）
-LEGACY_FILE = Path("E:/Images/FFmpeg压片工具/ffmpeg_compressor.py")
+LEGACY_FILE = _find_legacy_file()
 
 
 @pytest.fixture(scope="module")
@@ -19,6 +31,8 @@ def legacy():
     import importlib.util
     import sys
 
+    if LEGACY_FILE is None:
+        pytest.skip("未配置 VIDEOCLIP_LEGACY_DIR，跳过搬迁等价性对比")
     spec = importlib.util.spec_from_file_location("legacy_compressor", LEGACY_FILE)
     module = importlib.util.module_from_spec(spec)
     sys.modules["legacy_compressor"] = module
@@ -116,10 +130,13 @@ class TestCompressPage:
     def test_stop_all_and_shutdown_are_safe(self, window, tmp_path, monkeypatch):
         from compressor import paths as cpaths
 
+        previous = cpaths.data_dir()
         cpaths.set_data_dir(tmp_path)
-        window.compress_page.stop_all()
-        window.compress_page.shutdown()
-        cpaths.set_data_dir(cpaths._DEFAULT_DIR)
+        try:
+            window.compress_page.stop_all()
+            window.compress_page.shutdown()
+        finally:
+            cpaths.set_data_dir(previous)
 
     def test_command_preview_reflects_config(self, window, qapp, tmp_path):
         """改配置后命令预览应同步更新（防回归：信号漏接）。"""
@@ -179,8 +196,8 @@ class TestOutputNaming:
         assert page.ed_output.text() == str(tmp_path / "mine.mp4")
 
 
-@pytest.mark.skipif(not LEGACY_FILE.is_file(),
-                    reason="旧的独立压片工具不在原位，跳过搬迁等价性对比")
+@pytest.mark.skipif(LEGACY_FILE is None,
+                    reason="未找到旧版 ffmpeg_compressor.py（可设 VIDEOCLIP_LEGACY_DIR），跳过搬迁等价性对比")
 class TestMigrationEquivalence:
     """搬迁是否等价：新旧实现生成的命令必须逐字节一致。"""
 

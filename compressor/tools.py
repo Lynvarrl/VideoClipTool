@@ -7,13 +7,22 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
-FFPROBE = shutil.which("ffprobe") or "ffprobe"
+
+def _resolve_tool(env_name: str, default_name: str) -> str:
+    configured = os.environ.get(env_name, "").strip()
+    if configured:
+        return os.path.expanduser(configured)
+    return shutil.which(default_name) or default_name
+
+
+FFMPEG = _resolve_tool("FFMPEG_PATH", "ffmpeg")
+FFPROBE = _resolve_tool("FFPROBE_PATH", "ffprobe")
 
 
 def ffmpeg_available() -> bool:

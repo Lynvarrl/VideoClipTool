@@ -25,7 +25,7 @@
 
 | 项目 | 实测结果 |
 | --- | --- |
-| FFmpeg | `8.1.1-full_build-www.gyan.dev`（`C:\ffmpeg\bin\ffmpeg.exe`） |
+| FFmpeg | `8.1.1-full_build-www.gyan.dev`（PATH 中的 `ffmpeg`） |
 | 可用滤镜 | `libvmaf`、`ssim`、`psnr`、`xpsnr`、`ssim360`、`vmafmotion` |
 | libvmaf 输入顺序 | `ffmpeg -h filter=libvmaf` 明确为 `#0 main`（失真）/ `#1 reference`（参考） |
 | 内置模型 | `vmaf_v0.6.1`、`vmaf_v0.6.1neg`、`vmaf_4k_v0.6.1`、`vmaf_4k_v0.6.1neg`（全部可用） |
@@ -489,7 +489,7 @@ class QualityPanel(QGroupBox):
 9. **剪辑 / 拼接成片不可比**：参考重建方案未做，此类成片需用原始素材分别评价。
 10. **长视频成本未评估**：L2 逐帧 pts（`-count_packets`，不解码）与 5 个探针点在超长视频上的开销未实测。
 11. **分析目录不自动清理**：每次分析新建 `data/quality/<时间戳>/`，长视频的 `vmaf.json` 可达数十 MB，需手动清理。
-12. **离屏截图需显式字体目录**：演示脚本设了 `QT_QPA_FONTDIR=C:\Windows\Fonts`，否则离屏渲染中文显示为方块（仅影响截图，不影响正常界面）。
+12. **离屏截图需显式字体目录**：演示脚本将 `QT_QPA_FONTDIR` 指向系统 Fonts 目录（如 `%WINDIR%\Fonts`），否则离屏渲染中文显示为方块（仅影响截图，不影响正常界面）。
 
 > 第 6、10 条在批次 1 已处理（分级加密采样已接入、长视频成本已实测并改为窗口抽样），
 > 详见第 18、19 节。
@@ -643,7 +643,7 @@ class QualityPanel(QGroupBox):
 11. **分析目录不自动清理**：每次分析新建 `data/quality/<时间戳>/`（续跑复用同一目录），
     长视频的原始 JSON 可达数十 MB，需手动清理。
 12. **耗时估算是线性外推**：按像素×帧数估算，未考虑片源复杂度与磁盘速度，仅用于「要不要跑全量」的判断。
-13. **离屏截图需显式字体目录**：`QT_QPA_FONTDIR=C:\Windows\Fonts`（仅影响截图）。
+13. **离屏截图需显式字体目录**：`QT_QPA_FONTDIR` 指向系统 Fonts 目录（如 `%WINDIR%\Fonts`，仅影响截图）。
 
 ---
 

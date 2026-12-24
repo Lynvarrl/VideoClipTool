@@ -74,6 +74,47 @@ class TestMainEntry:
 
         assert isinstance(main.missing_tools(), list)
 
+    def test_tool_path_env_overrides(self, tmp_path, monkeypatch):
+        import json
+        import types
+
+        import main
+        import probe_service
+        from compressor.tools import _resolve_tool
+
+        fake_ffmpeg = tmp_path / "ffmpeg-custom.exe"
+        fake_ffprobe = tmp_path / "ffprobe-custom.exe"
+        fake_ffmpeg.write_bytes(b"")
+        fake_ffprobe.write_bytes(b"")
+        monkeypatch.setenv("FFMPEG_PATH", str(fake_ffmpeg))
+        monkeypatch.setenv("FFPROBE_PATH", str(fake_ffprobe))
+
+        assert main.missing_tools() == []
+        assert probe_service.resolve_ffprobe() == str(fake_ffprobe)
+        assert _resolve_tool("FFMPEG_PATH", "ffmpeg") == str(fake_ffmpeg)
+
+        captured = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            payload = {
+                "streams": [{
+                    "codec_type": "video", "codec_name": "h264",
+                    "width": 320, "height": 240, "avg_frame_rate": "30/1",
+                    "pix_fmt": "yuv420p",
+                }],
+                "format": {"duration": "1.0"},
+            }
+            return types.SimpleNamespace(
+                returncode=0, stdout=json.dumps(payload).encode("utf-8"), stderr=b""
+            )
+
+        media_file = tmp_path / "sample.mp4"
+        media_file.write_bytes(b"demo")
+        monkeypatch.setattr(probe_service.subprocess, "run", _fake_run)
+        probe_service.probe_media(str(media_file), with_keyframe_interval=False)
+        assert captured["cmd"][0] == str(fake_ffprobe)
+
     def test_entry_point_runs(self):
         """真跑一遍入口（子进程）：能捕获漏 import、启动期异常。"""
         proc = _run_entry()

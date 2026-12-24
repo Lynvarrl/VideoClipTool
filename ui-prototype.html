@@ -416,7 +416,7 @@ kbd{font:11px var(--mono);color:var(--text-3);border:1px solid var(--line);borde
               <div class="panel-ft">
                 <div class="total"><span id="totalLabel">合计</span><b id="seqTotal">00:00:00.000</b></div>
                 <div class="form">
-                  <label class="fld full"><span>输出目录</span><input class="inp" id="outDir" value="E:\素材\旅行" readonly><button class="btn sm" id="browseBtn">浏览…</button></label>
+                  <label class="fld full"><span>输出目录</span><input class="inp" id="outDir" value="./素材/旅行" readonly><button class="btn sm" id="browseBtn">浏览…</button></label>
                   <label class="fld full"><span>文件名</span><input class="inp" id="outName" value="旅行_海边日落_拼接.mp4"></label>
                   <div class="fld full" id="modeRow">
                     <span>处理模式</span>
@@ -458,7 +458,7 @@ kbd{font:11px var(--mono);color:var(--text-3);border:1px solid var(--line);borde
             </div>
             <div class="panel-ft">
               <div class="form">
-                <label class="fld full"><span>输出目录</span><input class="inp" value="E:\out" readonly><button class="btn sm">浏览…</button></label>
+                <label class="fld full"><span>输出目录</span><input class="inp" value="./out" readonly><button class="btn sm">浏览…</button></label>
                 <label class="fld full"><span>命名模板</span><input class="inp mono" id="tpl" value="{name}_{spec}"></label>
                 <div class="hintline">输出名预览：<b id="tplPreview" style="font-family:var(--mono)"></b></div>
                 <div class="total" style="margin:6px 0 0"><span>汇总</span><b style="font-size:13px">2.10 GB → 0.61 GB · 省 71%</b></div>
@@ -1016,7 +1016,7 @@ function buildCmd(){
   const ext=box==='auto'?'.mp4':box,src='旅行_海边日落.mp4';
   const out=$('#tpl').value.replace('{name}','旅行_海边日落').replace('{spec}',tag)+ext;
   $('#tplPreview').textContent=out;
-  $('#cmdText').textContent=`ffmpeg -hide_banner -y -i "E:\\素材\\${src}" ${v} ${a}${raw?' '+raw:''} "E:\\out\\${out}"`;
+  $('#cmdText').textContent=`ffmpeg -hide_banner -y -i "./素材/${src}" ${v} ${a}${raw?' '+raw:''} "./out/${out}"`;
 }
 function applyPreset(){
   const p=PRESETS[$('#presetSel').value];if(!p)return;

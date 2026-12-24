@@ -200,3 +200,8 @@ class TestBuildConcatCommand:
         cmd = build_concat_command("list.txt", "out.mp4")
         assert isinstance(cmd, list)
         assert all(isinstance(p, str) for p in cmd)
+
+    def test_ffmpeg_path_env_override(self, monkeypatch):
+        custom = r"D:\Portable FFmpeg\bin\ffmpeg.exe"
+        monkeypatch.setenv("FFMPEG_PATH", custom)
+        assert build_concat_command("list.txt", "out.mp4")[0] == custom

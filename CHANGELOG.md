@@ -14,10 +14,22 @@
   （`VideoSpec.timeline_duration`）复测，以帧时间轴为准；跨度未测到时行为不变。
   真实素材复测：VMAF 92.01 / SSIM 0.9721（695 帧）。
 
+### 变更（Changed）
+
+- **移除写死的本机绝对路径**：旧压片工具迁移目录不再默认指向固定盘符，改为按
+  `VIDEOCLIP_LEGACY_DIR` 环境变量或项目同级 `FFmpeg压片工具` 目录查找；测试中的旧文件
+  对照复用同一查找逻辑（找不到自动跳过）；原型页与文档中的本机绝对路径改为相对路径或环境变量。
+- **FFmpeg 路径支持环境变量**：剪辑与压片均支持 `FFMPEG_PATH` / `FFPROBE_PATH` 指定可执行文件，
+  未设置时沿用 `PATH`；压片配置/日志目录支持 `VIDEOCLIP_DATA_DIR` 覆盖，便于跨电脑使用。
+
 ### 测试（Tests）
 
 - `tests/test_quality.py` 新增 5 条（末段 pts 命令、解析与帧时间轴跨度、时长口径
-  判定、末段复测触发条件、MP4→MKV 容器时长口径端到端），共 105 条；全量 443 passed。
+  判定、末段复测触发条件、MP4→MKV 容器时长口径端到端），共 105 条。
+- 路径与环境变量覆盖新增 4 条；统一隔离测试的压片配置/日志目录（修复测试把配置写回仓库
+  `data/last_config.json` 的问题），补齐 `test_shift_step` 的 `FakePlayer.stop()` 收尾桩，
+  并让旧工具对照测试在未配置 `VIDEOCLIP_LEGACY_DIR` 时自动跳过。全量 489 passed
+  （未设置旧目录环境变量时为 486 passed, 3 skipped）。
 
 ### 文档（Documentation）
 
@@ -345,7 +357,7 @@
 
 ### 新增（Added）
 
-- **压缩（压片）页**：由 `E:\Images\FFmpeg压片工具\ffmpeg_compressor.py`
+- **压缩（压片）页**：由原独立压片工具的 `ffmpeg_compressor.py`
   （2430 行单文件）拆分并入，新增 `compressor/` 包：
   `dialects / config / registry / media / builder / util / presets /
   worker / queue / page / paths / tools`。

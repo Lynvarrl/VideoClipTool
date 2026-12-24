@@ -49,9 +49,10 @@ def _isolated_data(tmp_path):
     """运行日志与预设都落到临时目录，不碰真实 data/。"""
     from compressor import paths as cpaths
 
+    previous = cpaths.data_dir()
     cpaths.set_data_dir(tmp_path)
     yield
-    cpaths.set_data_dir(cpaths._DEFAULT_DIR)
+    cpaths.set_data_dir(previous)
 
 
 @pytest.fixture()

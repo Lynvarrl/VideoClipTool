@@ -16,6 +16,26 @@ if PROJECT_ROOT not in sys.path:
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
+@pytest.fixture(scope="session")
+def _session_isolated_data_root(tmp_path_factory):
+    """整个测试会话的兜底数据目录（防止延迟关闭窗口在测试收尾时写回真实 data/）。"""
+    return tmp_path_factory.mktemp("vct_session_data")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_compressor_data_dir(tmp_path, monkeypatch, _session_isolated_data_root):
+    """隔离压片配置/日志目录，测试不读取也不写入仓库真实的 data/。"""
+    from compressor import paths as cpaths
+
+    isolated = tmp_path / "data"
+    cpaths.set_data_dir(isolated)
+    monkeypatch.setenv("VIDEOCLIP_DATA_DIR", str(isolated))
+    try:
+        yield
+    finally:
+        cpaths.set_data_dir(_session_isolated_data_root)
+
+
 def _gen(args: list, path: str) -> None:
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + args + [path]
     subprocess.run(cmd, check=True, creationflags=CREATE_NO_WINDOW)

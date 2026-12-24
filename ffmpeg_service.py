@@ -25,9 +25,16 @@ from typing import Callable, List, Optional, Tuple
 
 import win_perf
 from models import ClipItem, ExportMode, Project, ms_to_seconds
-from probe_service import FFPROBE_NAME, probe_media
+from probe_service import probe_media, resolve_ffprobe
 
 FFMPEG_NAME = "ffmpeg"
+FFMPEG_PATH_ENV = "FFMPEG_PATH"
+
+
+def resolve_ffmpeg() -> str:
+    """返回 ffmpeg 可执行文件：优先 FFMPEG_PATH 环境变量，否则用 PATH 中的 ffmpeg。"""
+    configured = os.environ.get(FFMPEG_PATH_ENV, "").strip()
+    return os.path.expanduser(configured) if configured else FFMPEG_NAME
 
 # 进度回调：当前阶段完成百分比（0-1），用于外部加权计算总进度
 ProgressCb = Callable[[float], None]
@@ -117,7 +124,7 @@ def write_concat_list(file_paths: List[str], list_path: str) -> None:
 
 
 def _common_prefix() -> List[str]:
-    return [FFMPEG_NAME, "-y", "-hide_banner", "-loglevel", "info",
+    return [resolve_ffmpeg(), "-y", "-hide_banner", "-loglevel", "info",
             "-progress", "pipe:1", "-nostats"]
 
 
@@ -513,7 +520,7 @@ def export_project(
     on_log: LogCb,
     *,
     overwrite: bool = False,
-    ffprobe_path: str = FFPROBE_NAME,
+    ffprobe_path: str | None = None,
     temp_root: Optional[str] = None,
 ) -> ExportResult:
     """执行完整导出流程，返回结果（success / failed / cancelled）。"""
@@ -630,7 +637,7 @@ def export_project(
                 return result
 
             try:
-                info = probe_media(out_path, ffprobe_path=ffprobe_path,
+                info = probe_media(out_path, ffprobe_path=ffprobe_path or resolve_ffprobe(),
                                    with_keyframe_interval=False)
                 actual_ms = info.duration_ms
             except Exception as exc:
@@ -682,10 +689,11 @@ def export_project(
         return result
     except FileNotFoundError as exc:
         # 只有真的找不到 ffmpeg 才提示装 FFmpeg，避免掩盖其他"文件不存在"错误
-        if shutil.which(FFMPEG_NAME) is None:
+        ffmpeg_tool = resolve_ffmpeg()
+        if shutil.which(ffmpeg_tool) is None:
             result.message = (
-                f"未找到 FFmpeg（{FFMPEG_NAME}）。请安装 FFmpeg 并加入 PATH，"
-                "或在 README 中查看配置方式。"
+                f"未找到 FFmpeg（{ffmpeg_tool}）。请安装 FFmpeg 并加入 PATH，"
+                "或设置 FFMPEG_PATH 环境变量（详见 README）。"
             )
         else:
             result.message = f"导出失败：{exc}"
@@ -816,10 +824,11 @@ def export_concat_direct(
             return result
 
     except FileNotFoundError as exc:
-        if shutil.which(FFMPEG_NAME) is None:
+        ffmpeg_tool = resolve_ffmpeg()
+        if shutil.which(ffmpeg_tool) is None:
             result.message = (
-                f"未找到 FFmpeg（{FFMPEG_NAME}）。请安装 FFmpeg 并加入 PATH，"
-                "或在 README 中查看配置方式。"
+                f"未找到 FFmpeg（{ffmpeg_tool}）。请安装 FFmpeg 并加入 PATH，"
+                "或设置 FFMPEG_PATH 环境变量（详见 README）。"
             )
         else:
             result.message = f"导出失败：{exc}"

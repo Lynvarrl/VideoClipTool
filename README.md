@@ -87,7 +87,7 @@
   关键事件（开始 / 结束 / 错误 / 看门狗 / 异常 traceback）追加写入
   `data/compressor_run.log`（超 512 KiB 自动轮转），`pythonw` 无控制台也能事后查证
 - **预设**：内置 7 个常用预设，可保存自己的配置；输出路径绝不与输入相同，同名自动加序号
-- 预设与上次配置保存在 `data/`（首次运行会从旧压片工具目录自动迁移，不删原件）
+- 预设与上次配置保存在 `data/`（可用环境变量 `VIDEOCLIP_DATA_DIR` 改到别处；首次运行若配置了 `VIDEOCLIP_LEGACY_DIR` 或项目同级存在 `FFmpeg压片工具` 目录，会从中复制缺失配置，不删原件）
 
 > 压缩页的媒体探测字段（体积、总码率、逐条音轨码率）与剪辑侧口径不同，
 > 两套 ffprobe 解析各自独立，互不牵动。
@@ -117,7 +117,25 @@ ffmpeg -version
 ffprobe -version
 ```
 
-若 FFmpeg 不在 PATH 中，可在 `probe_service.py` 与 `ffmpeg_service.py` 顶部将默认命令名改为 FFmpeg 的完整路径。
+若 FFmpeg 不在 PATH 中，或不同电脑上的安装目录不同，**不用改源码**，启动前设置环境变量指向对应可执行文件即可（剪辑与压片两边都会读取）：
+
+```powershell
+# 当前终端临时生效
+$env:FFMPEG_PATH  = "D:\Tools\FFmpeg\bin\ffmpeg.exe"
+$env:FFPROBE_PATH = "D:\Tools\FFmpeg\bin\ffprobe.exe"
+python main.py
+
+# 如需永久生效（仅影响当前 Windows 用户，设置后重新打开终端）
+[Environment]::SetEnvironmentVariable("FFMPEG_PATH",  "D:\Tools\FFmpeg\bin\ffmpeg.exe", "User")
+[Environment]::SetEnvironmentVariable("FFPROBE_PATH", "D:\Tools\FFmpeg\bin\ffprobe.exe", "User")
+```
+
+压片配置相关可选环境变量：
+
+| 环境变量 | 用途 |
+|---|---|
+| `VIDEOCLIP_DATA_DIR` | 自定义压片预设、上次配置、日志与画质分析工作目录（默认 `<项目>/data`） |
+| `VIDEOCLIP_LEGACY_DIR` | 指定旧版独立「FFmpeg压片工具」所在目录，用于首次迁移 `presets.json` / `last_config.json`；不设置时只尝试项目同级目录 `../FFmpeg压片工具`，找不到就跳过 |
 
 ## 启动
 
@@ -293,7 +311,7 @@ tests/               pytest 测试
 - 多音轨补齐以「音轨数量」为准：若某片段只有 1 条音轨而其他片段有 2 条，第 2 条会被静音填充；不按语言标签做跨片匹配
 - 字幕流、字体/图片附件等非音视频流不会写入输出（设计目标仅视频+音轨）
 - 取消导出时正在编码的临时文件会被终止并清理，但极端情况下（如磁盘写入被系统阻塞）进程可能无法立即终止，程序会强制结束
-- 不实现时间轴拖拽、转场、字幕等复杂编辑功能（设计目标即轻量）
+- 不实现转场、字幕等专业复杂编辑功能（设计目标即轻量；单片截取支持拖动时间轴手柄设置入点/出点）
 - 输出文件名需包含受支持的扩展名（.mp4 / .mkv / .mov / .avi / .ts / .webm / .flv）
 - 预览播放依赖 Windows 系统解码器（Media Foundation）：MP4/H.264/AAC 通常可直接预览；实测 AAC/MP3/Opus/FLAC/AC3/EAC3、MKV/MP4、多音轨、96kHz、5.1 声道均可正常出声；个别特殊编码仍可能预览失败，此时界面会提示并回退到手动输入时间码，FFmpeg 导出不受影响
 - 预览的音轨选择只作用于预览，不影响导出的音轨内容（导出始终按所选模式处理全部音轨）；预览输出设备选择仅本次运行有效，不会修改系统默认设备

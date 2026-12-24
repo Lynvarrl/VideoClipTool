@@ -19,16 +19,16 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from compressor import paths as compressor_paths
-from ffmpeg_service import FFMPEG_NAME
+from ffmpeg_service import resolve_ffmpeg
 from main_window import MainWindow
-from probe_service import FFPROBE_NAME
+from probe_service import resolve_ffprobe
 from ui_kit import build_ui_font, install_wheel_scroll_filter
 import win_perf
 
 
 def missing_tools() -> list[str]:
-    """返回 PATH 中缺失的命令名（ffmpeg / ffprobe）。"""
-    return [name for name in (FFMPEG_NAME, FFPROBE_NAME) if shutil.which(name) is None]
+    """返回缺失的 ffmpeg / ffprobe（名称或配置的可执行文件路径）。"""
+    return [name for name in (resolve_ffmpeg(), resolve_ffprobe()) if shutil.which(name) is None]
 
 
 def crash_log_path() -> Path:
@@ -71,9 +71,12 @@ def main() -> int:
     # 普通滚轮统一滚页面，避免指针停在下拉框/数字框/滑块上时误改参数
     install_wheel_scroll_filter(app)
 
-    # 压片模块的预设/配置目录；首次运行会从旧的独立压片工具迁移（不删原件）
+    # 压片模块的预设/配置目录：默认 <项目>/data，可用 VIDEOCLIP_DATA_DIR 覆盖；
+    # 若配置了 VIDEOCLIP_LEGACY_DIR 或同级存在旧目录，首次运行自动迁移（不删原件）
+    configured_data = os.environ.get("VIDEOCLIP_DATA_DIR", "").strip()
     compressor_paths.set_data_dir(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+        Path(configured_data).expanduser() if configured_data
+        else Path(__file__).resolve().parent / "data"
     )
     compressor_paths.migrate_legacy_files()
 
@@ -82,9 +85,9 @@ def main() -> int:
         # 启动时就提示，避免用户走完整个打点流程、点「开始导出」才发现 FFmpeg 不可用
         QMessageBox.warning(
             None, "未找到 FFmpeg",
-            f"未在 PATH 中找到：{'、'.join(gone)}\n\n"
+            f"未找到：{'、'.join(gone)}\n\n"
             "本程序依赖 FFmpeg 完成视频探测与导出。请安装 FFmpeg 并将其 bin 目录加入 PATH，"
-            "或在 README 中查看配置方式（winget install ffmpeg）。\n\n"
+            "或设置 FFMPEG_PATH / FFPROBE_PATH 环境变量（winget install ffmpeg 也可安装）。\n\n"
             "程序仍会启动，但导入与导出都会失败。",
         )
 

@@ -14,6 +14,13 @@ from typing import Optional
 from models import AudioStreamInfo, MediaInfo
 
 FFPROBE_NAME = "ffprobe"
+FFPROBE_PATH_ENV = "FFPROBE_PATH"
+
+
+def resolve_ffprobe() -> str:
+    """返回 ffprobe 可执行文件：优先 FFPROBE_PATH 环境变量，否则用 PATH 中的 ffprobe。"""
+    configured = os.environ.get(FFPROBE_PATH_ENV, "").strip()
+    return os.path.expanduser(configured) if configured else FFPROBE_NAME
 
 
 class ProbeError(Exception):
@@ -46,7 +53,7 @@ def _stream_duration_ms(stream: dict) -> Optional[int]:
         return None
 
 
-def probe_media(path: str, ffprobe_path: str = FFPROBE_NAME,
+def probe_media(path: str, ffprobe_path: str | None = None,
                 with_keyframe_interval: bool = True) -> MediaInfo:
     """探测单个媒体文件的基本信息。
 
@@ -57,6 +64,7 @@ def probe_media(path: str, ffprobe_path: str = FFPROBE_NAME,
     if not os.path.isfile(path):
         raise ProbeError(f"文件不存在：{path}")
 
+    ffprobe_path = ffprobe_path or resolve_ffprobe()
     cmd = [
         ffprobe_path,
         "-v", "error",
@@ -147,13 +155,14 @@ def probe_media(path: str, ffprobe_path: str = FFPROBE_NAME,
     )
 
 
-def probe_keyframe_interval_ms(path: str, ffprobe_path: str = FFPROBE_NAME,
+def probe_keyframe_interval_ms(path: str, ffprobe_path: str | None = None,
                                window_s: float = 60.0) -> Optional[int]:
     """估算视频的平均关键帧间隔（毫秒）；无法获取时返回 None。
 
     只读取开头 ``window_s`` 秒内的关键帧时间戳，代价很小。用于提示：
     快速模式（流复制）的裁剪起点会被吸附到最近的关键帧，GOP 越大偏差越大。
     """
+    ffprobe_path = ffprobe_path or resolve_ffprobe()
     cmd = [
         ffprobe_path, "-v", "error",
         "-select_streams", "v:0",

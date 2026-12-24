@@ -48,6 +48,9 @@ class FakePlayer:
     def pause(self):
         self.paused = True
 
+    def stop(self):  # 关闭窗口 closeEvent 会调用 player.stop()
+        self.paused = True
+
 
 @pytest.fixture()
 def player(window, monkeypatch):

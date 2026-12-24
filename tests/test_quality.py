@@ -68,8 +68,8 @@ def test_log_name_rejects_windows_absolute_path():
 
 
 def test_escape_filter_path_windows_drive():
-    assert quality.escape_filter_path(r"E:\Images\x.json") == \
-        "E\\\\:/Images/x.json"
+    assert quality.escape_filter_path(r"E:\demo\x.json") == \
+        "E\\\\:/demo/x.json"
 
 
 def test_probe_command_seeks_both_inputs_equally():
