@@ -849,6 +849,7 @@ select='eq(mod(round((t+START)*REF_FPS),K),PHASE)'
 3. **分数不含降帧率本身的损失**，只能与同模式结果比较。
 4. **VFR 仍按 L1 拒绝**：时间锚定抽帧虽能处理丢帧缺口，但没有放宽可变帧率判定。
 5. **慢动作 / 近似静态画面可能被误拒**：邻帧差值小于 0.005 时按「无法确认」拒绝。
+   （批次 6 起已改为候选集交集判定：分辨不出相邻源帧的探针点不算反对票，静态画面按时间网格同帧评分，不再拒绝。）
 6. **相位只在核对窗口上验证**：未核对片段里若成片时间轴相位不同，不会被检出。
 7. **未在真实长视频上实测帧率对齐**：现有真实素材两侧都是 60fps，不属于该场景；
    目前只有 3 秒合成素材的端到端验证。
@@ -892,7 +893,7 @@ select='eq(mod(round((t+START)*REF_FPS),K),PHASE)'
 | `pair_graph` | 抽帧时两侧 `settb=AVTB,setpts=PTS-STARTPTS`，按帧序配对 |
 | `build_probe_calib_command` + `calibration_frame` | 校准步：`-ss` 取成片落点帧（framecrc stdout、`-enc_time_base 1/1000000`、`-an`），j = round((seek + pts − first_offset) × dist.fps)，`first_offset = max(0, start_time − format_start_time)` |
 | `build_neighbor_probe_command` / `neighbor_ref_seek` | 参考侧显式 seek：`start_time + (k×j+offset)/fps − 0.5/fps`，offset ∈ {−2,−1,0,+1,+2} |
-| `judge_probe_neighbors` | 五方向比对（`NEIGHBOR_OFFSETS`）：最优 ∈ {−1,0,+1} 且比次优高 ≥ 0.005 且 ≥60% 探针点唯一最好 → pass 并记 `content_offset`；最优为 ±2 或方向摇摆 → suspect（「没有稳定的逐帧对应关系」）；缺分 → failed；静态 → inconclusive |
+| `judge_probe_neighbors` | 五方向比对（`NEIGHBOR_OFFSETS`）：最优 ∈ {−1,0,+1} 且比次优高 ≥ 0.005 且 ≥60% 探针点唯一最好 → pass 并记 `content_offset`；最优为 ±2 或方向摇摆 → suspect（「没有稳定的逐帧对应关系」）；缺分 → failed；静态 → inconclusive（**批次 6 起改为候选集交集判定并锚定时间相位，见 §24**） |
 | `QualityPipeline._after_probes` → `_apply_content_phase` | pass 且 `content_offset≠0`：`phase = (ts_phase + offset) mod k`，写回计划与 runlog，后续评分/窗口续跑校验都用内容相位 |
 | `ProbeResult` | 增 `neighbor_prev2` / `neighbor_next2` / `content_offset` |
 | `compressor/builder.py` | `-r <fps>` → 与缩放滤镜合并为 `-vf …,fps=<fps>`：fps 滤镜按帧序取帧，成片 348 帧、相位恒定（+1） |
@@ -962,6 +963,70 @@ SSIM 0.9721（695 帧全量）；预检明细「时长一致：通过（原始 1
 3. 帧时间轴跨度只在时长超出 L1 容差时才测（正常通过路径不增加任何进程开销）。
 4. 容器报告时长的口径差异仅说明「为什么不能直接相减」：若成片实际多出 / 少掉
    末尾帧，跨度会如实反映并拒绝。
+
+## 24. 批次 6：长视频 60→30 的 L3 内容探针误拒（鲁棒性）
+
+真实素材：VRChat 录屏 `2025-12-23 17-54-43.mkv`（60fps，1273.5s，start_time 0.021）
+与 `…_av1_nvenc_cq48_30fps_acopy.mkv`（AV1 nvenc cq48，start_time 0.033）。
+
+时间基修复后（§24 前置：`build_frame_pts_command` 固定微秒时间基）L2 已稳定通过
+（2 窗口共配对 300 帧、未配对 0、最大偏差 5ms），卡点转到 L3 五方向比对：
+5 个探针点（127.37 / 382.07 / 636.77 / 891.47 / 1146.17s）里最好方向 +1
+中位 0.974，只比 0 方向 0.973 高 **0.001**，低于旧阈值 0.005 → suspect 拒绝出分。
+
+### 24.1 根因
+
+1. **阈值把「分不出」当成「对不上」**：60fps VRChat 素材相邻源帧高度相似，
+   部分探针点各方向 SSIM 只差 0.0001（甚至 0.000008），且 891s 处全方向 ≈0.99
+   近乎静态。旧判定看整体中位数差 ≥ 0.005 且 ≥60% 探针点唯一最好，把静止点
+   和几乎相同的点都算成「反对票」。
+2. **探针「0 方向」的坐标没锚定到 L2 时间相位实际选中的帧**（更危险）：
+   探针按 `k×j + offset` 取参考帧，但抽帧滤镜按**绝对时间**选帧。两侧首帧起点
+   差半个源帧（0.021 vs 0.033）时，`k×j` 落到另一个相位 —— 这份素材里探针报的
+   「+1」其实是时间相位 0 早就选对的帧（两窗口实测 VMAF：相位 0 为 88.26 / 87.84，
+   相位 1 为 81.84 / 86.65，相位 0 明显更好）。若不修坐标就按 +1 换相位，
+   `(ts_phase + offset) % k` 会把对的相位翻错。
+
+### 24.2 改动
+
+**A. 判定改为「候选集逐点交集」**（`judge_probe_neighbors`）
+
+* 每点取与最好方向相差 ≤ `NEIGHBOR_TIE_EPS=0.005` 的方向作为该点候选（分辨不出
+  的方向都算候选，不逼它对出唯一答案）；
+* 各点候选集求交集：含 0 → pass、content_offset=0 按时间网格同帧评分；不含 0
+  但唯一命中 {−1,+1} → pass 并记 `content_offset`；交集为空（各点矛盾）或只落在
+  ±2 → suspect；全点都分不出方向（`blind_all`）→ pass 且按同帧评分；
+* `ProbeResult.ambiguous`：有并列/静态点时置 True，pass 报告写入 warnings 备注；
+* 旧常量 `NEIGHBOR_MARGIN` / `NEIGHBOR_BEST_RATIO` 移除（被 `NEIGHBOR_TIE_EPS` 取代）。
+
+**C. 探针相位锚定**（`source_frame_phase` / `time_phase_frame_index` /
+`neighbor_base_index`）
+
+* `source_frame_phase(ref, idx, k)` 与 `decimate_filter` 用同一规则
+  `round((first_frame_offset + idx/fps) × fps) mod k`；
+* `neighbor_base_index(...)`：按两侧 `start_time` 把成片第 j 帧换到绝对时间，
+  在参考里找离它最近、相位等于 `ts_phase` 的源帧，作为探针「0 方向」；
+* `neighbor_ref_seek(ref, base_index, offset)` 改为相对锚定帧取 ±offset；
+  流水线 `_on_probe_calib` 与独立函数 `run_probe_neighbors` 都改用锚定帧；
+* `_apply_content_phase` 不变（坐标已锚定，0 = 该相位选中帧，±1 = 相邻源帧，
+  `(ts_phase + off) % k` 即内容相位）。
+
+### 24.3 测试与验证
+
+* 新增/更新：`test_judge_probe_neighbors_verdicts`（静态改判 pass+ambiguous）、
+  `test_judge_probe_neighbors_tolerates_uninformative_points`（仿真实分布：
+  旧中位数差 0.00095 会拒、新交集 {0} 通过）、`test_neighbor_base_index_anchors_to_time_phase`
+  （真实 start_time 0.021/0.033 口径：ts_phase 0 → 22923，ts_phase 1 → 22922）。
+* `tests/test_quality.py` 111 passed（含 60→30 合成端到端：正常出分、内容 +1 换相位、
+  ±2 拒绝）。
+
+### 24.4 已知限制（A+C 之后）
+
+1. 候选集交集判定要求**每个**探针点都能容忍同一个方向；若某一点画面特别有
+   判别力且指向 +1、另一点指向 0，仍会拒绝（宁可拒绝不硬出分）。
+2. 静默点靠 `NEIGHBOR_TIE_EPS=0.005` 判定，阈值是经验值；若压缩质量极低导致
+   各方向 SSIM 都退化到差值 < 0.005，可能被整体判成 degenerate 而按同帧评分
+   （仍受 L2 时间戳配对约束）。
 
 
 

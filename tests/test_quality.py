@@ -1023,12 +1023,12 @@ def test_calibration_frame_and_ref_seek():
 
     ref = _ref60()
     ref.start_time = 0.03
-    # 成片第 103 帧 → 参考第 206±offset 个源帧（首帧 0.03 起）的中点 seek
-    assert quality.neighbor_ref_seek(ref, 2, 103, 0) == pytest.approx(
+    # 参考第 206±offset 个源帧（首帧 0.03 起）的中点 seek
+    assert quality.neighbor_ref_seek(ref, 206, 0) == pytest.approx(
         0.03 + 206 / 60 - 0.5 / 60, abs=1e-6)
-    assert quality.neighbor_ref_seek(ref, 2, 103, -1) == pytest.approx(
+    assert quality.neighbor_ref_seek(ref, 206, -1) == pytest.approx(
         0.03 + 205 / 60 - 0.5 / 60, abs=1e-6)
-    assert quality.neighbor_ref_seek(ref, 2, 0, -2) == 0.0          # 夹到 ≥ 0
+    assert quality.neighbor_ref_seek(ref, 0, -2) == 0.0          # 夹到 ≥ 0
 
     # 首帧偏移：start_time − format_start_time（不小于 0）
     no_audio = _dist30(start_time=0.033, format_start_time=0.033)
@@ -1180,16 +1180,81 @@ def test_judge_probe_neighbors_verdicts():
              1: [0.94, 0.94, 0.95, 0.94, 0.94], 2: [0.90] * 5}
     shaky = quality.judge_probe_neighbors(times, swing)
     assert shaky.verdict == "suspect" and shaky.content_offset is None
+    assert "互相矛盾" in shaky.detail
     assert "没有稳定的逐帧对应关系" in shaky.detail
 
+    # 静态画面：五个方向完全一样 → 分辨不出方向，但时间轴由 L2 验证过，
+    # 按时间网格同帧评分（pass + ambiguous），不再拒绝出分
     static = quality.judge_probe_neighbors(
         times, scores(0.99, 0.99, 0.99, 0.99, 0.99))
-    assert static.verdict == "inconclusive"
+    assert static.verdict == "pass" and static.content_offset == 0
+    assert static.ambiguous is True and "静态" in static.detail
 
     missing = quality.judge_probe_neighbors(
         times, {-2: [0.9] * 5, -1: [0.9] * 5, 0: [0.97] * 5, 1: [0.9] * 5,
                 2: [0.9] * 2})
     assert missing.verdict == "failed"
+
+
+def test_judge_probe_neighbors_tolerates_uninformative_points():
+    """各点分辨力不同：只要每点都「能接受 0 方向、分辨不出别的方向」，
+    交集含 0 就应按时间网格同帧评分；真实 60fps 录屏素材就是这种分布。"""
+    times = [1.0, 2.0, 3.0, 4.0, 5.0]
+
+    def row(grid, next_, prev=0.90, prev2=0.86, next2=0.86):
+        return {-2: prev2, -1: prev, 0: grid, 1: next_, 2: next2}
+
+    # 仿真真实素材（按 C 锚定后的坐标）：5 个点里 2 个点 0 明显最好、2 个点
+    # 0 与 −1 几乎并列、1 个点全方向静态 → 交集 {0}。
+    # 旧「中位数差 ≥ 0.005」判定在同样数据上中位数差只有 0.00095，会判 suspect
+    rows = [
+        {-2: 0.86, -1: 0.973260, 0: 0.973268, 1: 0.86, 2: 0.86},
+        {-2: 0.86, -1: 0.884, 0: 0.9675, 1: 0.86, 2: 0.86},
+        {-2: 0.86, -1: 0.974231, 0: 0.974212, 1: 0.86, 2: 0.86},
+        {-2: 0.990, -1: 0.990, 0: 0.990, 1: 0.990, 2: 0.990},
+        {-2: 0.86, -1: 0.969091, 0: 0.976741, 1: 0.86, 2: 0.86},
+    ]
+    scores = {off: [r[off] for r in rows] for off in quality.NEIGHBOR_OFFSETS}
+    res = quality.judge_probe_neighbors(times, scores)
+    assert res.verdict == "pass" and res.content_offset == 0
+    assert res.ambiguous is True          # 有并列点，备注里要说明
+
+    # 全部点都分不出 0 与 +1：含 0 → 按时间网格评分，但标 ambiguous
+    rows = [row(0.975, 0.974)] * 5
+    scores = {off: [r[off] for r in rows] for off in quality.NEIGHBOR_OFFSETS}
+    tie = quality.judge_probe_neighbors(times, scores)
+    assert tie.verdict == "pass" and tie.content_offset == 0
+    assert tie.ambiguous is True and "候选方向交集 +0 / +1" in tie.detail
+
+    # 某点 +2 明显最好、其余点 0 明显最好 → 交集为空 → suspect
+    rows = [row(0.86, 0.87, next2=0.97)] + [row(0.97, 0.92)] * 4
+    scores = {off: [r[off] for r in rows] for off in quality.NEIGHBOR_OFFSETS}
+    bad = quality.judge_probe_neighbors(times, scores)
+    assert bad.verdict == "suspect" and bad.content_offset is None
+
+
+def test_neighbor_base_index_anchors_to_time_phase():
+    """探针「0 方向」必须锚到时间相位实际选中的源帧（C）。"""
+    # 合成素材两侧首帧都从 0 起：锚定结果 = k × j（与旧行为一致）
+    ref = _ref60()
+    dist = _dist30()
+    assert quality.neighbor_base_index(ref, 2, 103, dist, ts_phase=0) == 206
+    # 两侧首帧严格对齐时，第 103 帧（3.4333s）左右两侧的相位 1 帧等距，
+    # 取哪一个都行（相对它 +1 或 −1 都能指回同一网格帧 206）
+    assert quality.neighbor_base_index(ref, 2, 103, dist, ts_phase=1) in (205, 207)
+
+    # 真实素材口径：mkv 原片首帧 0.021（format 0），成片首帧 0.033
+    ref_mkv = _ref60(start_time=0.021, format_start_time=0.0, duration=1273.5)
+    dist_mkv = _dist30(start_time=0.033, format_start_time=0.0, duration=1273.5)
+    j = 11461                 # t ≈ 382.0663s，对应原片帧号约 22922.7
+    # 时间相位 0 选中的是第 22923 个源帧（不是 k×j=22922）
+    assert quality.source_frame_phase(ref_mkv, 22923, 2) == 0
+    assert quality.source_frame_phase(ref_mkv, 22922, 2) == 1
+    assert quality.neighbor_base_index(ref_mkv, 2, j, dist_mkv, ts_phase=0) == 22923
+    # 时间相位 1 选中的是离 382.0663s 最近的相位 1 帧：22922
+    assert quality.neighbor_base_index(ref_mkv, 2, j, dist_mkv, ts_phase=1) == 22922
+    # 没有 dist_spec 时退回 k×j
+    assert quality.neighbor_base_index(ref_mkv, 2, j, None, ts_phase=0) == 22922
 
 
 def test_neighbor_probe_commands_use_explicit_seeks():
