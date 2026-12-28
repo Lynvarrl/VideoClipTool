@@ -83,8 +83,9 @@ NEIGHBOR_ACCEPT_OFFSETS = (-1, 0, 1)
 NEIGHBOR_LABELS = {-2: "前二源帧", -1: "前一源帧", 0: "同时间网格帧",
                    1: "后一源帧", 2: "后二源帧"}
 NEIGHBOR_FILE_TAG = {-2: "prev2", -1: "prev", 0: "grid", 1: "next", 2: "next2"}
-NEIGHBOR_MARGIN = 0.005    # 最好方向中位数 − 次好方向中位数 的最小可接受差
-NEIGHBOR_BEST_RATIO = 0.6  # 至少这个比例的探针点上「最好方向」要唯一最好
+# 某点各方向与最好方向相差 ≤ 该值即视为「该点分辨不出」（60fps 录屏相邻源帧
+# 本来就几乎一样、静态画面各方向完全相同，不能把「分不出来」当成「对不上」）。
+NEIGHBOR_TIE_EPS = 0.005
 
 # L2 时间轴配对
 PAIR_RATIO_LIMIT = 0.005   # 允许的未配对比例（0.5%）
@@ -578,14 +579,70 @@ def first_frame_offset(spec: VideoSpec) -> float:
     return max(0.0, st - (spec.format_start_time or 0.0))
 
 
-def neighbor_ref_seek(ref: VideoSpec, k: int, j_land: int, offset: int) -> float:
-    """校准出成片落点帧 j 后，参考侧第「k×j + offset」个源帧的中点 seek 时间。
+def source_frame_phase(ref: VideoSpec, index: int, k: int) -> int:
+    """参考第 index 个源帧会被抽帧滤镜的哪个相位选中。
+
+    与 `decimate_filter` 同一规则：滤镜看到的相对时间 t 是「流内时间 −
+    format.start_time」，select 判 `round((t + seek) × fps) mod k`，加回 seek
+    后 = `first_frame_offset(ref) + index / fps`，乘 fps 再四舍五入。
+    """
+    k = max(1, int(k))
+    pos = first_frame_offset(ref) * (ref.fps or 0.0) + int(index)
+    return int(math.floor(pos + 0.5)) % k
+
+
+def time_phase_frame_index(ref: VideoSpec, k: int, j_land: int,
+                           dist: VideoSpec | None, ts_phase: int) -> int | None:
+    """成片第 j_land 帧那个绝对时间点，参考侧最接近的源帧序号（不限相位）。
+
+    用两侧 start_time + 帧序号 / fps 换算绝对时间（与 `decimate_filter` 按
+    绝对时间选帧一致），再从四舍五入值往两边找离绝对时间最近的帧。
+    """
+    if dist is None or dist.fps <= 0 or ref.fps <= 0:
+        return None
+    t_dist = (dist.start_time or 0.0) + int(j_land) / dist.fps
+    i0 = int(round((t_dist - (ref.start_time or 0.0)) * ref.fps))
+    return max(0, i0)
+
+
+def neighbor_base_index(ref: VideoSpec, k: int, j_land: int,
+                        dist: VideoSpec | None, ts_phase: int) -> int:
+    """探针「0 方向」的参考源帧序号：时间相位 ts_phase 在成片第 j_land 帧处
+    实际选中的那一帧（评分时真正会和成片这一帧比的那一帧）。
+
+    不能直接写 k×j_land：抽帧滤镜按**绝对时间**选帧，两侧首帧起点差半个源帧
+    时（实测 mkv 原片 start_time 0.021 / 成片 0.033），k×j_land 会落到另一个
+    相位上 —— 探针报出的「+1」其实是时间相位早已选对的帧，按它换相位反而会
+    把对的相位翻错。
+    """
+    k = max(1, int(k))
+    i0 = time_phase_frame_index(ref, k, j_land, dist, ts_phase)
+    if i0 is None:
+        return k * int(j_land)
+    t_dist = (dist.start_time or 0.0) + int(j_land) / dist.fps
+    need = int(ts_phase) % k
+    best: int | None = None
+    best_dt = 0.0
+    for d in (-1, 0, 1, -2, 2):
+        idx = i0 + d
+        if idx < 0 or source_frame_phase(ref, idx, k) != need:
+            continue
+        dt = abs((ref.start_time or 0.0) + idx / ref.fps - t_dist)
+        if best is None or dt < best_dt - 1e-9:
+            best, best_dt = idx, dt
+    if best is None:                     # 理论上不会发生：每 k 帧必有一个目标相位
+        return i0
+    return best
+
+
+def neighbor_ref_seek(ref: VideoSpec, base_index: int, offset: int) -> float:
+    """探针某方向（参考源帧序号 = base_index + offset）的中点 seek 时间。
 
     源帧序号按 `流起始 start_time + 序号 / fps` 计（首帧序号 0），再减半个
-    源帧间隔做中点 seek；结果夹到 ≥ 0。
+    源帧间隔做中点 seek；结果夹到 ≥ 0。base_index 见 `neighbor_base_index`。
     """
     r_int = (1.0 / ref.fps) if ref.fps > 0 else 0.0
-    idx = int(k) * int(j_land) + int(offset)
+    idx = int(base_index) + int(offset)
     return max(0.0, round((ref.start_time or 0.0) + idx * r_int - r_int / 2.0, 6))
 
 
@@ -972,6 +1029,10 @@ def _neighbor_medians_text(medians: dict[int, float]) -> str:
     return " / ".join(f"{off:+d} 源帧 {medians[off]:.3f}" for off in NEIGHBOR_OFFSETS)
 
 
+def _offsets_text(offsets) -> str:
+    return " / ".join(f"{int(o):+d}" for o in sorted(offsets))
+
+
 def judge_probe_neighbors(times: list[float],
                           scores: dict[int, list[float]]) -> ProbeResult:
     """帧率对齐评价的 L3：五方向内容比对（同样是**风险探测**）。
@@ -980,18 +1041,22 @@ def judge_probe_neighbors(times: list[float],
     「成片这一帧的内容就是那个时间点的参考帧」——把参考前一帧的内容
     重新打上当前时间戳，时间戳照样对得上，但内容错位一个源帧。
     所以每个探针点都拿成片的**同一帧**去对参考的五个方向
-    （``NEIGHBOR_OFFSETS`` = -2 / -1 / 0 / +1 / +2 个源帧，0 即时间网格同帧）。
+    （``NEIGHBOR_OFFSETS`` = -2 / -1 / 0 / +1 / +2 个源帧，0 即第一层时间
+    相位实际选中的那一帧，见 `neighbor_base_index`）。
 
-    判定：
+    判定用「候选集交集」而不是「中位数差阈值」：
 
-    * 最好与次好方向都 ≥ STATIC_LEVEL → 画面过于静态，无法验证（inconclusive）；
-    * 最好方向属于 {-1, 0, +1}、中位数比次好方向高 ≥ NEIGHBOR_MARGIN、且在
-      ≥ NEIGHBOR_BEST_RATIO 的探针点上唯一最好 → pass，并记下
-      ``content_offset`` = 最好方向（成片这一帧实际对应的源帧偏移：+1 表示
-      成片第 j 帧的内容是参考第 k×j+1 帧，如 ffmpeg fps 滤镜在源首帧非 0 时
-      固定取后一源帧）；
-    * 其余（最好方向是 ±2，或方向在各探针点之间摇摆 / 差得不够）→ suspect：
-      成片帧与参考帧没有稳定的逐帧对应关系；
+    * 每点取与这一点最好方向相差 ≤ ``NEIGHBOR_TIE_EPS`` 的方向作为候选 ——
+      这些方向的画面在该点分辨不出来（60fps 录屏相邻源帧本来就几乎一样、
+      静态画面各方向完全相同，不能把「分不出来」当成「对不上」）；
+    * 各点候选集求交集：含 0 → pass，按时间网格相位评分（其余候选可能是
+      静态画面或相邻源帧几乎相同，记 ``ambiguous``）；
+    * 交集不含 0、但唯一命中 {-1, +1} → pass 并记 ``content_offset``
+      （成片这一帧实际对应源帧偏移，评分阶段按内容相位换抽帧相位）；
+    * 交集为空（各点指向互相矛盾）→ suspect：没有稳定的逐帧对应关系；
+    * 交集只落在 ±2 或同时含 -1 与 +1（无法唯一确定）→ suspect：拒绝出分；
+    * 每一点都分辨不出方向 → pass、``content_offset=0``、``ambiguous=True``，
+      按时间网格同帧评分（画面过于静态，但时间轴已由 L2 验证）；
     * 任一方向缺分 → failed。
     """
     n = len(times)
@@ -1007,37 +1072,74 @@ def judge_probe_neighbors(times: list[float],
         return res
 
     medians = {off: _median(scores[off]) for off in NEIGHBOR_OFFSETS}
-    ranked = sorted(NEIGHBOR_OFFSETS, key=lambda off: (-medians[off], abs(off)))
-    best, second = ranked[0], ranked[1]
-    if medians[best] >= STATIC_LEVEL and medians[second] >= STATIC_LEVEL:
-        res.verdict = "inconclusive"
-        res.detail = (f"画面过于静态（最好方向 {medians[best]:.3f} / "
-                      f"次好方向 {medians[second]:.3f}），无法验证帧对应关系")
+    summary = _neighbor_medians_text(medians)
+
+    candidates: list[set[int]] = []
+    for i in range(n):
+        vals = {off: scores[off][i] for off in NEIGHBOR_OFFSETS}
+        top = max(vals.values())
+        candidates.append({off for off, v in vals.items()
+                           if top - v <= NEIGHBOR_TIE_EPS})
+    common = set(NEIGHBOR_OFFSETS)
+    for cand in candidates:
+        common &= cand
+    blind_all = all(len(c) == len(NEIGHBOR_OFFSETS) for c in candidates)
+    any_tie = any(len(c) > 1 for c in candidates)
+
+    if not common:
+        ranked = sorted(NEIGHBOR_OFFSETS, key=lambda off: (-medians[off], abs(off)))
+        best = ranked[0]
+        res.verdict = "suspect"
+        if best in NEIGHBOR_ACCEPT_OFFSETS:
+            res.detail = (
+                f"五方向比对（{summary}）：各探针点能对上的源帧方向互相矛盾"
+                f"（候选集交集为空）—— 成片帧与参考帧没有稳定的逐帧对应关系")
+        else:
+            res.detail = (
+                f"五方向比对（{summary}）：成片帧最好地匹配参考「{NEIGHBOR_LABELS[best]}」"
+                f"（偏移 {best:+d}），错开不止 1 个源帧 —— "
+                f"成片帧与参考帧没有稳定的逐帧对应关系")
         return res
 
-    wins = 0
-    for i in range(n):
-        values = [scores[off][i] for off in NEIGHBOR_OFFSETS]
-        top = max(values)
-        if values.count(top) == 1 and top == scores[best][i]:
-            wins += 1
-    gap = medians[best] - medians[second]
-    summary = _neighbor_medians_text(medians)
-    if (best in NEIGHBOR_ACCEPT_OFFSETS and gap >= NEIGHBOR_MARGIN
-            and wins / n >= NEIGHBOR_BEST_RATIO):
+    if 0 in common:
         res.verdict = "pass"
-        res.content_offset = best
-        res.detail = (
-            f"五方向比对（{summary}）：成片帧对应参考「{NEIGHBOR_LABELS[best]}」"
-            f"（偏移 {best:+d}，中位数 {medians[best]:.3f}），比次好方向高 "
-            f"{gap:.3f}，{wins}/{n} 个探针点唯一最好")
+        res.content_offset = 0
+        if blind_all:
+            res.ambiguous = True
+            res.detail = (
+                f"五方向比对（{summary}）：每个点的五个方向之差都在 "
+                f"{NEIGHBOR_TIE_EPS:.3f} 以内（画面过于静态，分不出相邻源帧），"
+                f"按时间网格同帧评分")
+        elif common == {0}:
+            res.ambiguous = any_tie
+            res.detail = (
+                f"五方向比对（{summary}）：成片帧对应参考「{NEIGHBOR_LABELS[0]}」"
+                f"（偏移 +0，候选集交集 {_offsets_text(common)}）")
+        else:
+            res.ambiguous = True
+            res.detail = (
+                f"五方向比对（{summary}）：候选方向交集 {_offsets_text(common)}，"
+                f"含时间网格同帧（0），按时间网格同帧评分")
         return res
+
+    accepted = [o for o in sorted(common) if o in NEIGHBOR_ACCEPT_OFFSETS]
+    if len(accepted) == 1:
+        off = int(accepted[0])
+        res.verdict = "pass"
+        res.content_offset = off
+        res.detail = (
+            f"五方向比对（{summary}）：成片帧对应参考「{NEIGHBOR_LABELS[off]}」"
+            f"（偏移 {off:+d}，候选集交集 {_offsets_text(common)}），"
+            f"评分按内容相位对齐")
+        return res
+
+    ranked = sorted(NEIGHBOR_OFFSETS, key=lambda off: (-medians[off], abs(off)))
+    best = ranked[0]
     res.verdict = "suspect"
     if best in NEIGHBOR_ACCEPT_OFFSETS:
         res.detail = (
-            f"五方向比对（{summary}）：最好方向「{NEIGHBOR_LABELS[best]}」只比"
-            f"次好方向高 {gap:.3f}，{wins}/{n} 个探针点唯一最好 —— "
-            f"成片帧与参考帧没有稳定的逐帧对应关系")
+            f"五方向比对（{summary}）：候选方向交集 {_offsets_text(common)} "
+            f"无法唯一确定对应帧 —— 成片帧与参考帧没有稳定的逐帧对应关系")
     else:
         res.detail = (
             f"五方向比对（{summary}）：成片帧最好地匹配参考「{NEIGHBOR_LABELS[best]}」"
@@ -1359,6 +1461,7 @@ def run_probe_neighbors(dist: str, ref: str, ref_spec: VideoSpec,
     """
     workdir = Path(workdir)
     k = int((decim or {}).get("k", 1) or 1)
+    ts_phase = int((decim or {}).get("phase", 0) or 0)
     times = probe_times(ref_spec)
     if dist_fps > 0:
         # 对齐到成片帧率网格：否则可能取到参考里被抽掉的那一帧
@@ -1372,9 +1475,10 @@ def run_probe_neighbors(dist: str, ref: str, ref_spec: VideoSpec,
         j_land = calibration_frame(out, d_seek, first, dist_fps) if code == 0 else None
         if j_land is None:
             continue                      # 缺分 → judge 返回 failed
+        base_idx = neighbor_base_index(ref_spec, k, j_land, dist_spec, ts_phase)
         for off in NEIGHBOR_OFFSETS:
             name = f"neighbor_{NEIGHBOR_FILE_TAG[off]}_{i}.log"
-            r_seek = neighbor_ref_seek(ref_spec, k, j_land, off)
+            r_seek = neighbor_ref_seek(ref_spec, base_idx, off)
             code, _, _ = _run(
                 build_neighbor_probe_command(dist, ref, d_seek, r_seek, name),
                 cwd=workdir, timeout=120)
@@ -2064,11 +2168,14 @@ class QualityPipeline:
         cal["j"] = j_land
         total = len(self._data["probe_times"])
         k = int((self._decim or {}).get("k", 1) or 1)
+        ts_phase = int((self._decim or {}).get("phase", 0) or 0)
         if j_land is not None:
+            base_idx = neighbor_base_index(ref, k, j_land, dist, ts_phase)
+            cal["base_idx"] = base_idx
             for off in NEIGHBOR_OFFSETS:
                 tag = NEIGHBOR_FILE_TAG[off]
                 log_name = f"neighbor_{tag}_{i}.log"
-                r_seek = neighbor_ref_seek(ref, k, j_land, off)
+                r_seek = neighbor_ref_seek(ref, base_idx, off)
                 self._append(
                     f"邻帧探针（{NEIGHBOR_LABELS[off]}）{i + 1}/{total}",
                     build_neighbor_probe_command(self.dist, self.ref,
@@ -2116,12 +2223,16 @@ class QualityPipeline:
         checks.append(CheckItem("L3", "probe", title,
                                 probe.verdict == "pass", probe.detail))
         ok = probe.verdict == "pass"
+        notes = list(base.notes)
+        if ok and probe.ambiguous:
+            notes.append("内容探针：相邻源帧在部分/全部探针点分辨不出（画面过静或"
+                         "几乎重复），未换相位，按时间网格相位评分；详见预检明细")
         pre = PrecheckResult(
             ok=ok, mode=(self.compare if ok else "rejected"),
             code="" if ok else "probe",
             reasons=[] if ok else [f"{title}：{probe.detail}"],
             checks=checks, ref=ref, dist=dist, probe=probe,
-            pairing=base.pairing, notes=list(base.notes))
+            pairing=base.pairing, notes=notes)
         if not ok:
             self._reject(pre)
             return False
@@ -2136,6 +2247,10 @@ class QualityPipeline:
         源帧（ffmpeg fps 滤镜在源首帧非 0 时的行为），内容相位 = 时间相位 +
         内容偏移。评分的抽帧必须按**内容相位**抽，否则配到的全是错一帧的参考帧
         （实测相位 1 时 SSIM 0.889 / VMAF 68，内容相位下 0.974 / 96）。
+
+        偏移的坐标系已经由 `neighbor_base_index` 锚定在时间相位实际选中的
+        源帧上：0 = 该相位选中的帧，±1 = 它前/后一个源帧，所以
+        `(ts_phase + off) % k` 就是内容相位，直接换相位即可。
         """
         off = probe.content_offset
         if not self._decim or off in (None, 0):
@@ -2415,6 +2530,12 @@ class QualityPipeline:
                     f"（整数倍 {fa.get('k')}，相位 {fa.get('phase')}{extra}），"
                     f"参考已抽帧到成片帧率后再比较；分数只反映编码损失，"
                     f"不含降帧率本身的损失，不可与严格模式或缩放评价的结果直接比较")
+                probe_res = (result.precheck.probe
+                             if result.precheck is not None else None)
+                if probe_res is not None and getattr(probe_res, "ambiguous", False):
+                    result.warnings.append(
+                        "内容探针：相邻源帧在部分/全部探针点分辨不出（画面过静"
+                        "或几乎重复），未换相位，按时间网格相位评分")
             if self._resumed:
                 result.warnings.append(
                     f"本次续跑复用了 {self._resumed} 个已完成窗口的结果")

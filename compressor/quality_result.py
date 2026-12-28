@@ -103,6 +103,9 @@ class ProbeResult:
     neighbor_prev2: list[float] = field(default_factory=list)
     neighbor_next2: list[float] = field(default_factory=list)
     content_offset: int | None = None
+    # 帧率对齐评价：相邻源帧在各探针点分辨不出来（静态画面 / 几乎重复），
+    # 判定按时间网格相位评分；不参与拒绝
+    ambiguous: bool = False
 
 
 @dataclass

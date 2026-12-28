@@ -6,6 +6,25 @@
 
 ### 修复（Fixed）
 
+- **画质分析（帧率对齐评价）：L3 内容探针把「相邻源帧分辨不出」误判为「对不上」，
+  高帧率 / 近静态素材被拒绝出分**。旧判定要求五方向中最好方向的中位数比次好高
+  ≥ 0.005 且 ≥60% 探针点唯一最好；实测 60fps VRChat 录屏→30fps，相邻源帧
+  SSIM 只差 0.0001~0.001、部分点近乎静态，被判 suspect 拒绝。现 `judge_probe_neighbors()`
+  改为**候选集逐点交集**：每点取与最好方向相差 ≤ `NEIGHBOR_TIE_EPS=0.005` 的方向为
+  候选，各点交集含 0（时间网格同帧）→ 通过并按同帧评分；不含 0 但唯一命中
+  {−1,+1} → 通过并记内容偏移；交集为空（各点矛盾）或只落在 ±2 → 仍拒绝；
+  全点分辨不出方向 → 通过 + `ProbeResult.ambiguous` 备注（不再 inconclusive）。
+  `NEIGHBOR_MARGIN` / `NEIGHBOR_BEST_RATIO` 移除。
+
+- **画质分析（帧率对齐评价）：内容探针「0 方向」坐标未锚定时间相位，会报出
+  +1 偏移并把对的相位翻错**。探针原按参考 `k×j + offset` 取帧，抽帧滤镜却按
+  绝对时间选帧；两侧首帧起点差半帧（实测原片 start_time 0.021 / 成片 0.033）时
+  `k×j` 落到另一相位上，探针报的「+1」实际是时间相位 0 已选对的帧（两窗口
+  实测 VMAF 88.26 / 87.84 vs 81.84 / 86.65）。新增 `source_frame_phase()` /
+  `time_phase_frame_index()` / `neighbor_base_index()`（与 `decimate_filter` 同规则），
+  探针 0 方向锚定到 L2 时间相位在成片落点实际选中的源帧；流水线与
+  `run_probe_neighbors()` 同步改用锚定帧，`neighbor_ref_seek(ref, base_index, offset)`。
+
 - **画质分析（帧率对齐评价）：某个窗口「抽帧后配对 0 帧」被拒绝出分**。
   `build_frame_pts_command()` 的 `framecrc` 没固定输出时间基，`-ss` 之后的相对
   时间戳被量化到各流自己的 1/帧率（原片 1/60、成片 1/30），误差可达 ±16.7ms，
@@ -34,6 +53,10 @@
 
 ### 测试（Tests）
 
+- `tests/test_quality.py`：更新 `test_judge_probe_neighbors_verdicts`（静态改判
+  pass + ambiguous）、新增 `test_judge_probe_neighbors_tolerates_uninformative_points`、
+  `test_neighbor_base_index_anchors_to_time_phase`，并更新 `neighbor_ref_seek`
+  调用；全量 490 passed, 3 skipped。
 - `tests/test_quality.py` 新增 2 条：帧时间戳命令固定微秒时间基，以及 60→30
   抽帧配对跨窗口一致性的回归（修前 `{0.137: [0], 1.379: [1], 2.026: [0]}` 相位
   随 seek 漂移）；全量 488 passed, 3 skipped。
