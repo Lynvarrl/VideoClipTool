@@ -1028,5 +1028,52 @@ SSIM 0.9721（695 帧全量）；预检明细「时长一致：通过（原始 1
    各方向 SSIM 都退化到差值 < 0.005，可能被整体判成 degenerate 而按同帧评分
    （仍受 L2 时间戳配对约束）。
 
+## 25. 批次 6B：帧率对齐评价的探针点按画面活动度自适应选取
+
+A+C 之后，固定 5 个百分比探针点仍可能整段撞上静态 / 慢画面（60fps 素材那里
+相邻源帧几乎一模一样，五方向 SSIM 差 < 0.005）。B 用一次低成本预扫，把探针点
+放到画面变化大的时刻。
+
+### 25.1 预扫
+
+* 命令（`build_activity_scan_command`）：`-skip_frame nokey` 只解关键帧 →
+  `scale=320:180,format=gray,tblend=all_mode=difference,signalstats,
+  metadata=print:key=lavfi.signalstats.YAVG` → `-f null -`，结果在 stderr。
+* 实测真实素材（AV1 1080p60，1273.5s）：323 个关键帧采样点，耗时 **1.7s**。
+  YAVG 分布 4~81（静态 4 分，运动 30~50，切镜 78~81），区分度足够。
+* `parse_activity_output`：按 `pts_time` → `YAVG` 配对解析；`scan_activity`
+  加上 `format_start_time` 偏移并裁剪到 `[0, duration]`。
+* 预扫失败（ffmpeg 不支持 skip_frame / 超时 30s / 无样本）一律不抛异常，返回
+  `([], {"reason": ...})`，退回等间距 `probe_times()`，不会拦住分析。
+
+### 25.2 选点（`plan_probe_times`）
+
+* 时间轴去掉首尾 `margin=min(10s, 5%)` 后等分 `len(PROBE_FRACTIONS)=5` 段；
+* 每段取活动度最高的采样点（并列取最早）—— 既有全片覆盖，又尽量落在高变化时刻；
+* 任一段没有采样 → 返回 []，退回等间距（不猜）；
+* 只在**帧率对齐评价**启用（严格模式仍用 `probe_times`），流水线在 `_after_verify`
+  调 `_activity_probe_times()`（`run_probe_neighbors()` 同步）；选中时刻照旧
+  对齐到成片帧率网格再进校准步。
+* 预扫结果写入 `self._data["probe_scan"]`（不用时也可查），通过时在 warnings 里
+  记一条「内容探针：按画面活动度自适应选取 5 个高变化时刻…」。
+
+### 25.3 测试
+
+* 新增 `test_parse_activity_output_and_plan_probe_times`（解析 / 每段取最大 /
+  并列取早 / 首尾余量 / 缺段退回）、`test_scan_activity_degrades_gracefully`
+  （文件不存在不抛异常）、`test_activity_scan_finds_high_motion_moments`
+  （静止段 vs 运动段活动度、5 点规划）；
+* `fm_clips` 的 ref60 改为 `-g 6`（0.1s 关键帧），所有 60→30 端到端测试都会
+  实际走自适应探针路径；`test_end_to_end_frame_match_60_to_30` 断言 warnings 含
+  「按画面活动度自适应选取」；
+* `tests/test_quality.py` 114 passed；全量 493 passed, 3 skipped。
+
+### 25.4 已知限制（B 之后）
+
+1. 预扫只解关键帧，活动度是「相邻关键帧的平均亮度差」，代表关键帧间隔内的
+   总体变化（切镜会得高分）；它只用来选探针时刻，不参与评分或判定。
+2. 长关键帧间隔的片源采样点少，某段没有采样时退回等间距（仍受 A+C 保护）。
+3. 预算内无法验证全部片源：预扫超时 30s 即放弃。
+
 
 
