@@ -1257,6 +1257,72 @@ def test_neighbor_base_index_anchors_to_time_phase():
     assert quality.neighbor_base_index(ref_mkv, 2, j, None, ts_phase=0) == 22922
 
 
+def test_parse_activity_output_and_plan_probe_times():
+    text = ("[Parsed_metadata_4 @ 0x1] frame:0    pts:4188    pts_time:4.188\n"
+            "[Parsed_metadata_4 @ 0x1] lavfi.signalstats.YAVG=4.58925\n"
+            "[Parsed_metadata_4 @ 0x1] frame:1    pts:8354    pts_time:8.354\n"
+            "[Parsed_metadata_4 @ 0x1] lavfi.signalstats.YAVG=80.0\n")
+    parsed = quality.parse_activity_output(text)
+    assert len(parsed) == 2
+    assert parsed[0] == pytest.approx((4.188, 4.58925))
+    assert parsed[1] == pytest.approx((8.354, 80.0))
+    assert quality.parse_activity_output("") == []
+
+    # 5 等分、margin=min(10, 5%×100)=5：每段 [5,23) [23,41) [41,59) [59,77) [77,95]
+    samples = [(1.0, 99.0),                       # 首端余量内，忽略
+               (10.0, 4.0), (20.0, 9.0),          # 段 0 → 20
+               (25.0, 5.0), (30.0, 5.0),          # 段 1 并列 → 取最早 25
+               (45.0, 2.0),                       # 段 2 → 45
+               (60.0, 6.0), (70.0, 6.5),          # 段 3 → 70
+               (80.0, 1.0),                       # 段 4 → 80
+               (99.0, 100.0)]                     # 尾端余量内，忽略
+    assert quality.plan_probe_times(samples, 100.0) == [20.0, 25.0, 45.0, 70.0, 80.0]
+
+    # 某段没有采样 → 不猜，返回 []（调用方退回等间距）
+    assert quality.plan_probe_times(
+        [s for s in samples if s[0] != 45.0], 100.0) == []
+    assert quality.plan_probe_times([], 100.0) == []
+    assert quality.plan_probe_times(samples, 0.0) == []
+    # 某段只有负活动度（异常值不计入）→ 该段视为无采样，返回 []
+    assert quality.plan_probe_times(
+        [(45.0, -1.0)] + [s for s in samples if s[0] != 45.0], 100.0) == []
+
+
+def test_scan_activity_degrades_gracefully(tmp_path):
+    """预扫失败（文件不存在 / ffmpeg 报错）不抛异常，调用方退回等间距。"""
+    spec = _ref60(duration=3.0)
+    samples, meta = quality.scan_activity(
+        str(tmp_path / "missing.mkv"), spec, tmp_path, timeout=20)
+    assert samples == [] and meta["reason"]
+    assert meta["points"] == 0
+
+
+def test_activity_scan_finds_high_motion_moments(tmp_path):
+    """静止段活动度低、运动段活动度高；自适应探针点落在高变化时刻。"""
+    if not _ffmpeg_ok():
+        pytest.skip("未找到 ffmpeg")
+    clip = tmp_path / "mixed.mp4"
+    bg, fg = tmp_path / "bg.mp4", tmp_path / "fg.mp4"
+    enc = ["-c:v", "libx264", "-preset", "ultrafast", "-g", "15",
+           "-pix_fmt", "yuv420p"]
+    _gen(["-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=2"] + enc, bg)
+    _gen(["-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2"] + enc, fg)
+    _gen(["-i", str(bg), "-i", str(fg), "-filter_complex",
+          "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]"] + enc, clip)
+    spec = quality.quick_spec(str(clip))
+    assert spec is not None and spec.duration > 3.5
+    samples, meta = quality.scan_activity(str(clip), spec, tmp_path, timeout=30)
+    assert len(samples) >= 6, meta
+    early = [a for t, a in samples if t < 1.8]
+    late = [a for t, a in samples if t > 2.2]
+    assert early and late
+    assert max(early) < min(late)                  # 运动段明显更活跃
+    plan = quality.plan_probe_times(samples, spec.duration)
+    assert len(plan) == len(quality.PROBE_FRACTIONS)
+    assert plan == sorted(plan)
+    assert all(0.1 < t < spec.duration - 0.1 for t in plan)
+
+
 def test_neighbor_probe_commands_use_explicit_seeks():
     calib = quality.build_probe_calib_command("d.mkv", 3.450033)
     assert calib[calib.index("-ss") + 1] == "3.450033"
@@ -1456,7 +1522,8 @@ def fm_clips(tmp_path_factory):
     offset2 = d / "dist30_offset2.mp4"
     dist24 = d / "dist24.mp4"
     _gen(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=3",
-          "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"], ref60)
+          "-c:v", "libx264", "-crf", "12", "-g", "6", "-pix_fmt", "yuv420p"],
+         ref60)
     _gen(["-i", str(ref60), "-vf", "fps=30", "-c:v", "libx264", "-crf", "32",
           "-pix_fmt", "yuv420p"], dist30)
     # 时间戳落在成片网格上，但内容固定对应参考的后一源帧（ref[2j+1]）：
@@ -1486,6 +1553,8 @@ def test_end_to_end_frame_match_60_to_30(fm_clips, tmp_path):
     text = quality.render_report(result)
     assert "帧率对齐" in text and "不含降帧率本身的损失" in text
     assert "不可与严格模式" in text
+    # ref60 关键帧间隔 6 帧（0.1s）：活动度预扫可用，探针点走自适应选取
+    assert any("按画面活动度自适应选取" in w for w in result.warnings)
 
 
 def test_end_to_end_strict_still_rejects_fps_mismatch(fm_clips, tmp_path):

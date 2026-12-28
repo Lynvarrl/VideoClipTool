@@ -86,6 +86,13 @@ NEIGHBOR_FILE_TAG = {-2: "prev2", -1: "prev", 0: "grid", 1: "next", 2: "next2"}
 # 某点各方向与最好方向相差 ≤ 该值即视为「该点分辨不出」（60fps 录屏相邻源帧
 # 本来就几乎一样、静态画面各方向完全相同，不能把「分不出来」当成「对不上」）。
 NEIGHBOR_TIE_EPS = 0.005
+# 帧率对齐评价的探针点自适应：先用「关键帧活动度预扫」估计画面变化速度，
+# 每个等分时间段取活动度最高的时刻 —— 固定百分比探针可能整体落在静态/慢画面
+# 上（60fps 素材那里相邻源帧几乎一模一样，五个方向分辨不出）。
+ACTIVITY_SCAN_WIDTH = 320
+ACTIVITY_SCAN_HEIGHT = 180
+ACTIVITY_SCAN_TIMEOUT_S = 30.0   # 预扫最多等这么久，超时/失败退回等间距探针点
+ACTIVITY_EDGE_MARGIN_S = 10.0    # 探针点避开首尾（给 seek / 取帧留余量）
 
 # L2 时间轴配对
 PAIR_RATIO_LIMIT = 0.005   # 允许的未配对比例（0.5%）
@@ -933,6 +940,118 @@ def probe_times(spec: VideoSpec) -> list[float]:
             for f in PROBE_FRACTIONS]
 
 
+def build_activity_scan_command(path: str) -> list[str]:
+    """画面活动度预扫命令：只解关键帧（`-skip_frame nokey`，长视频 1~2s），
+    缩到 320×180 灰度，相邻采样帧做差取 signalstats 的 YAVG 均值作为活动度
+    （越大 = 画面变化越大 = 越容易分辨相邻源帧）。metadata=print 输出在 stderr。
+    """
+    vf = (f"scale={ACTIVITY_SCAN_WIDTH}:{ACTIVITY_SCAN_HEIGHT}:flags=bilinear,"
+          "format=gray,tblend=all_mode=difference,signalstats,"
+          "metadata=print:key=lavfi.signalstats.YAVG")
+    return [FFMPEG, "-hide_banner", "-nostats", "-skip_frame", "nokey",
+            "-i", str(path), "-an", "-sn", "-dn", "-vf", vf,
+            "-f", "null", "-"]
+
+
+def parse_activity_output(text: str) -> list[tuple[float, float]]:
+    """解析 metadata=print 输出为 [(pts_time, YAVG)]（按输出顺序）。"""
+    out: list[tuple[float, float]] = []
+    cur: float | None = None
+    for line in (text or "").splitlines():
+        m = re.search(r"pts_time:\s*([-+0-9.eE]+)", line)
+        if m:
+            try:
+                cur = float(m.group(1))
+            except ValueError:
+                cur = None
+            continue
+        if cur is not None and "lavfi.signalstats.YAVG=" in line:
+            try:
+                val = float(line.split("YAVG=", 1)[1].strip())
+            except ValueError:
+                val = None
+            if val is not None and math.isfinite(val) and math.isfinite(cur):
+                out.append((cur, val))
+            cur = None
+    return out
+
+
+def plan_probe_times(samples: list[tuple[float, float]], duration: float,
+                     count: int = len(PROBE_FRACTIONS),
+                     margin: float | None = None) -> list[float]:
+    """从活动度采样里挑探针时间点：把时间轴等分成 count 段，每段取活动度
+    最高的采样点（并列取最早）。既覆盖全片，又尽量落在画面变化大的时刻。
+
+    探针点避开首尾 margin；任一段没有采样时返回 []（调用方退回等间距
+    `probe_times`，不猜）。
+    """
+    if duration <= 0 or count <= 0 or not samples:
+        return []
+    if margin is None:
+        margin = min(ACTIVITY_EDGE_MARGIN_S, duration * 0.05)
+    lo = max(0.0, float(margin))
+    hi = duration - lo
+    if hi <= lo:
+        return []
+    span = (hi - lo) / count
+    buckets: list[list[tuple[float, float]]] = [[] for _ in range(count)]
+    for t, a in samples:
+        try:
+            tf, af = float(t), float(a)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(tf) and math.isfinite(af)) or af < 0:
+            continue
+        if tf < lo or tf > hi:
+            continue
+        b = int((tf - lo) / span)
+        if b >= count:
+            b = count - 1
+        buckets[b].append((tf, af))
+    if any(not bucket for bucket in buckets):
+        return []
+    picks: list[float] = []
+    for bucket in buckets:
+        best_t, best_a = bucket[0]
+        for t, a in bucket[1:]:
+            if a > best_a + 1e-12:
+                best_t, best_a = t, a
+        picks.append(round(best_t, 3))
+    return sorted(picks)
+
+
+def scan_activity(path: str, spec: VideoSpec,
+                  workdir: str | Path | None = None,
+                  timeout: float = ACTIVITY_SCAN_TIMEOUT_S
+                  ) -> tuple[list[tuple[float, float]], dict]:
+    """跑活动度预扫并解析。任何失败（ffmpeg 不支持 skip_frame / 超时 / 无样本）
+    都不抛异常：返回 ([], {"reason": ...})，调用方退回等间距探针点。"""
+    meta: dict = {"points": 0, "reason": "", "elapsed_s": 0.0}
+    if not FFMPEG:
+        meta["reason"] = "未找到 ffmpeg"
+        return [], meta
+    t0 = time.time()
+    try:
+        code, _out, err = _run(build_activity_scan_command(path), cwd=workdir,
+                               timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        meta["reason"] = f"预扫未完成：{e}"
+        return [], meta
+    meta["elapsed_s"] = round(time.time() - t0, 2)
+    if code != 0:
+        meta["reason"] = f"预扫退出码 {code}"
+        return [], meta
+    shift = float(spec.format_start_time or 0.0)
+    hi = (spec.duration + 0.5) if spec.duration > 0 else math.inf
+    samples = [(round(t + shift, 3), a) for t, a in parse_activity_output(err)]
+    samples = sorted(((t, a) for t, a in samples if -0.5 <= t <= hi),
+                     key=lambda it: it[0])
+    meta["points"] = len(samples)
+    if not samples:
+        meta["reason"] = "预扫没有有效采样"
+    return samples, meta
+
+
 # ---------------------------------------------------------------- 时间轴配对
 def match_timestamps(ref_pts: list[float], dist_pts: list[float],
                      tol: float) -> dict:
@@ -1463,6 +1582,10 @@ def run_probe_neighbors(dist: str, ref: str, ref_spec: VideoSpec,
     k = int((decim or {}).get("k", 1) or 1)
     ts_phase = int((decim or {}).get("phase", 0) or 0)
     times = probe_times(ref_spec)
+    samples, _scan_meta = scan_activity(ref, ref_spec, workdir)
+    active = plan_probe_times(samples, ref_spec.duration)
+    if active:
+        times = active
     if dist_fps > 0:
         # 对齐到成片帧率网格：否则可能取到参考里被抽掉的那一帧
         times = [round(t * dist_fps) / dist_fps for t in times]
@@ -2084,6 +2207,31 @@ class QualityPipeline:
         self._reject(pre)
         return False
 
+    def _activity_probe_times(self, ref: VideoSpec) -> list[float]:
+        """帧率对齐评价：按画面活动度自适应选探针时间点。
+
+        预扫只解参考的关键帧（长视频 1~2s），每段取活动度最高的时刻。
+        预扫失败/超时/样本不足返回 []，调用方退回等间距 `probe_times`。
+        """
+        samples, meta = scan_activity(self.ref, ref, self.workdir)
+        plan = plan_probe_times(samples, ref.duration)
+        acts = {round(t, 3): a for t, a in samples}
+        self._data["probe_scan"] = dict(meta, used=bool(plan), plan=list(plan),
+                                        activity=[acts.get(t) for t in plan])
+        if not plan:
+            runlog.log("quality",
+                       f"画面活动度预扫不可用（{meta.get('reason') or '样本不足'}），"
+                       f"探针点退回等间距")
+            return []
+        runlog.log("quality",
+                   f"画面活动度预扫：{meta.get('points')} 个采样点，"
+                   f"{meta.get('elapsed_s', 0)}s，探针点 {plan}")
+        self._data["probe_scan_note"] = (
+            f"内容探针：按画面活动度自适应选取 {len(plan)} 个高变化时刻"
+            f"（预扫 {meta.get('points', 0)} 点 / {meta.get('elapsed_s', 0):.1f}s），"
+            f"尽量避开静态片段")
+        return plan
+
     def _after_verify(self) -> bool:
         ref: VideoSpec = self._data["ref_spec"]
         dist: VideoSpec = self._data["dist_spec"]
@@ -2116,6 +2264,9 @@ class QualityPipeline:
         times = probe_times(ref)
         neighbors = bool(self._decim and dist.fps > 0 and ref.fps > 0)
         if neighbors:
+            # 帧率对齐评价：先按画面活动度自适应选探针时刻（静态/慢画面分辨不出
+            # 相邻源帧）；预扫不可用时退回等间距时间点
+            times = self._activity_probe_times(ref) or times
             # 对齐到成片帧率网格：否则可能取到参考里被丢弃的那一帧
             times = [round(t * dist.fps) / dist.fps for t in times]
         self._data["probe_times"] = times
@@ -2225,8 +2376,8 @@ class QualityPipeline:
         ok = probe.verdict == "pass"
         notes = list(base.notes)
         if ok and probe.ambiguous:
-            notes.append("内容探针：相邻源帧在部分/全部探针点分辨不出（画面过静或"
-                         "几乎重复），未换相位，按时间网格相位评分；详见预检明细")
+            notes.append("内容探针：部分/全部探针点相邻源帧得分接近（分辨不出"
+                         "方向），已按候选集交集判定、按时间网格相位评分；详见预检明细")
         pre = PrecheckResult(
             ok=ok, mode=(self.compare if ok else "rejected"),
             code="" if ok else "probe",
@@ -2534,8 +2685,11 @@ class QualityPipeline:
                              if result.precheck is not None else None)
                 if probe_res is not None and getattr(probe_res, "ambiguous", False):
                     result.warnings.append(
-                        "内容探针：相邻源帧在部分/全部探针点分辨不出（画面过静"
-                        "或几乎重复），未换相位，按时间网格相位评分")
+                        "内容探针：部分/全部探针点相邻源帧得分接近（分辨不出方向），"
+                        "已按候选集交集判定，按时间网格相位评分")
+                scan_note = self._data.get("probe_scan_note")
+                if scan_note:
+                    result.warnings.append(scan_note)
             if self._resumed:
                 result.warnings.append(
                     f"本次续跑复用了 {self._resumed} 个已完成窗口的结果")

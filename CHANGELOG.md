@@ -4,6 +4,18 @@
 
 ## [未发布]
 
+### 新增（Added）
+
+- **画质分析（帧率对齐评价）：内容探针点按画面活动度自适应选取**。固定 5 个
+  百分比探针点可能整段落在静态 / 慢画面上，相邻源帧分辨不出。现先做一次
+  「关键帧活动度预扫」（`build_activity_scan_command`：`-skip_frame nokey` 只解
+  关键帧 → 320×180 灰度 → 相邻帧差 `signalstats.YAVG`，真实 1273s AV1 素材
+  323 采样点仅 1.7s），`plan_probe_times()` 把时间轴去掉首尾余量后等分 5 段，
+  每段取活动度最高的时刻；预扫失败 / 超时（30s）/ 某段无采样时退回等间距
+  `probe_times()`，不拦住分析。仅帧率对齐评价启用（严格模式不变）；
+  `run_probe_neighbors()` 同步；通过时 warnings 记一条自适应选点说明。
+  新增 `scan_activity()` / `parse_activity_output()`，常量 `ACTIVITY_SCAN_*`。
+
 ### 修复（Fixed）
 
 - **画质分析（帧率对齐评价）：L3 内容探针把「相邻源帧分辨不出」误判为「对不上」，
@@ -53,6 +65,9 @@
 
 ### 测试（Tests）
 
+- `tests/test_quality.py` 新增 3 条：活动度输出解析与探针点规划、预扫失败退化、
+  静止/运动混合素材的预扫与 5 点规划；60→30 端到端夹具 ref 改用 `-g 6` 实际走
+  自适应探针路径；全量 493 passed, 3 skipped。
 - `tests/test_quality.py`：更新 `test_judge_probe_neighbors_verdicts`（静态改判
   pass + ambiguous）、新增 `test_judge_probe_neighbors_tolerates_uninformative_points`、
   `test_neighbor_base_index_anchors_to_time_phase`，并更新 `neighbor_ref_seek`
