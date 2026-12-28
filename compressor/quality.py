@@ -612,16 +612,23 @@ def build_frame_pts_command(path: str, start: float = 0.0,
     与评分命令用同样的 `-ss` / `-t` / 抽帧滤镜，因此验证的就是评分时真正会被
     配对的帧；两侧都走这条命令，时间戳同为「相对 seek 点」，配对不依赖任何
     关于容器时间基或偏移的假设。
+
+    `settb=AVTB` + `-enc_time_base 1/1000000` 固定微秒时间基：不加的话
+    framecrc 会把 `-ss` 之后的相对时间戳量化到各流自己的 1/帧率 时间基
+    （原片 1/60、成片 1/30），误差可达 ±16.7ms，超过半个源帧的容差 8.3ms；
+    能不能配上就变成看 seek 落在网格哪个位置 —— 实测同一相位在一个窗口
+    150/150 全配上、在另一个窗口 0/150 全配不上。
     """
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
     if float(start) > 0:
         cmd += ["-ss", f"{max(0.0, float(start)):.3f}"]
     cmd += ["-i", str(path)]
-    if vf:
-        cmd += ["-vf", vf]
+    vf_all = ",".join(part for part in (vf, "settb=AVTB") if part)
+    cmd += ["-vf", vf_all]
     if dur is not None:
         cmd += ["-t", f"{max(0.0, float(dur)):.3f}"]
-    cmd += ["-fps_mode", "passthrough", "-an", "-f", "framecrc", "-"]
+    cmd += ["-fps_mode", "passthrough", "-an",
+            "-enc_time_base", "1/1000000", "-f", "framecrc", "-"]
     return cmd
 
 

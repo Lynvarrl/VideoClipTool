@@ -1058,6 +1058,61 @@ def test_parse_framecrc_pts_uses_timebase_and_sorts():
     assert quality.parse_framecrc_pts("0, 0, 0, 1, 1, 0x0") == []
 
 
+def test_frame_pts_command_pins_microsecond_timebase():
+    """framecrc 默认把 -ss 后的相对时间戳量化到 1/帧率（原片 1/60、成片 1/30），
+    误差 ±16.7ms 已超过半个源帧容差 8.3ms —— 必须固定微秒时间基。"""
+    cmd = quality.build_frame_pts_command("r.mkv", 951.379, 5.0, "select='1'")
+    assert cmd[cmd.index("-enc_time_base") + 1] == "1/1000000"
+    assert cmd[-3:] == ["-f", "framecrc", "-"]
+    vf = cmd[cmd.index("-vf") + 1]
+    assert vf.startswith("select='1'") and vf.endswith("settb=AVTB")
+    # 成片侧不带抽帧滤镜也要归一 + 固定时间基
+    cmd2 = quality.build_frame_pts_command("d.mkv", 951.379, 5.0)
+    assert cmd2[cmd2.index("-enc_time_base") + 1] == "1/1000000"
+    assert cmd2[cmd2.index("-vf") + 1] == "settb=AVTB"
+
+
+def _framecrc_pts(cmd: list[str]) -> list[float]:
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", creationflags=CREATE_NO_WINDOW)
+    return quality.parse_framecrc_pts(p.stdout)
+
+
+def test_decimated_pairing_is_stable_across_windows(tmp_path):
+    """回归：60→30 帧率对齐时，正确相位必须对任意 seek 位置都配得上。
+
+    修之前 framecrc 把相对时间戳量化到 1/60、1/30，同一相位在一个窗口全配上、
+    另一个窗口 0 帧配上，流水线锁定错相位后第二个窗口被拒（decim_pair）。
+    """
+    if not _ffmpeg_ok():
+        pytest.skip("未找到 ffmpeg")
+    ref, dist = tmp_path / "r60.mkv", tmp_path / "d30.mkv"
+    _gen(["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=60:duration=4",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+          "-pix_fmt", "yuv420p"], ref)
+    _gen(["-i", str(ref), "-vf", "fps=30", "-c:v", "libx264",
+          "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p"], dist)
+    plan = quality.plan_frame_match(quality.COMPARE_FRAME_MATCH,
+                                    quality.quick_spec(str(ref)),
+                                    quality.quick_spec(str(dist)))
+    tol = 0.5 / 60.0
+    passed: dict[float, list[int]] = {}
+    for start in (0.137, 1.379, 2.026):
+        d_pts = _framecrc_pts(quality.build_frame_pts_command(
+            str(dist), start, 1.0))
+        assert d_pts, "成片时间戳应可读"
+        ok_phases = []
+        for phase in range(int(plan["k"])):
+            vf = quality.decimate_filter(dict(plan, phase=phase), start, phase)
+            r_pts = _framecrc_pts(quality.build_frame_pts_command(
+                str(ref), start, 1.0, vf))
+            if quality.pair_decimated(r_pts, d_pts, tol)["ok"]:
+                ok_phases.append(phase)
+        passed[start] = ok_phases
+    assert all(len(v) == 1 for v in passed.values()), passed
+    assert len({tuple(v) for v in passed.values()}) == 1, passed
+
+
 def test_pair_decimated_tolerance_must_be_half_source_interval():
     dist = [i / 30.0 for i in range(10)]
     ref = list(dist)                                   # 抽帧后落在成片网格上
