@@ -342,10 +342,14 @@ def compute_compat_audio_tracks(clips: List[ClipItem]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _read_pipe(stream, lines: "queue.Queue"):
-    """后台线程：持续读取进程管道并按行放入队列。"""
+def _read_pipe(stream, lines: "queue.Queue", tag: str):
+    """后台线程：持续读取进程管道，按行连同来源标签放入同一队列。
+
+    stdout（进度）与 stderr（日志）共用一个队列，主循环只要阻塞等待这一个
+    队列就能被任意一路输出唤醒，不会因为先等 stdout 超时而拖慢 stderr。
+    """
     for raw in iter(stream.readline, b""):
-        lines.put(raw)
+        lines.put((tag, raw))
     stream.close()
 
 
@@ -390,10 +394,9 @@ def _pump_ffmpeg(
     on_log: LogCb,
 ) -> Tuple[int, bool]:
     """读取 ffmpeg 进度/日志直到进程退出（run_ffmpeg 的内层循环）。"""
-    out_lines: "queue.Queue[bytes]" = queue.Queue()
-    err_lines: "queue.Queue[bytes]" = queue.Queue()
-    t_out = threading.Thread(target=_read_pipe, args=(proc.stdout, out_lines), daemon=True)
-    t_err = threading.Thread(target=_read_pipe, args=(proc.stderr, err_lines), daemon=True)
+    lines: "queue.Queue" = queue.Queue()  # 元素为 (来源标签 "out"/"err", 原始字节行)
+    t_out = threading.Thread(target=_read_pipe, args=(proc.stdout, lines, "out"), daemon=True)
+    t_err = threading.Thread(target=_read_pipe, args=(proc.stderr, lines, "err"), daemon=True)
     t_out.start()
     t_err.start()
 
@@ -415,6 +418,20 @@ def _pump_ffmpeg(
                 last_progress = pct
                 on_progress(pct)
 
+    def handle(tag: str, raw: bytes) -> None:
+        if tag == "out":
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line.startswith("progress="):
+                flush_progress()
+                progress_state.clear()
+            elif "=" in line:
+                k, _, v = line.partition("=")
+                progress_state[k.strip()] = v.strip()
+        else:
+            text = raw.decode("utf-8", errors="replace").rstrip()
+            if text:
+                on_log(text)
+
     while True:
         # 取消检查优先
         if cancel_event.is_set():
@@ -430,45 +447,25 @@ def _pump_ffmpeg(
                 proc.wait()
             break
 
-        if proc.poll() is not None and out_lines.empty() and err_lines.empty():
+        if proc.poll() is not None and lines.empty():
             break
 
         try:
-            raw = out_lines.get(timeout=0.05)
+            first = lines.get(timeout=0.05)
         except queue.Empty:
-            raw = None
-        if raw:
-            line = raw.decode("utf-8", errors="replace").strip()
-            if line.startswith("progress="):
-                flush_progress()
-                progress_state.clear()
-            elif "=" in line:
-                k, _, v = line.partition("=")
-                progress_state[k.strip()] = v.strip()
-        try:
-            raw_err = err_lines.get(timeout=0.0)
-        except queue.Empty:
-            raw_err = None
-        if raw_err:
-            text = raw_err.decode("utf-8", errors="replace").rstrip()
-            if text:
-                on_log(text)
+            continue
+        # 把已到达的输出一次性全部处理掉。不能每轮只取一行：ffmpeg 流复制瞬间
+        # 跑完时，stderr 里几十行日志若每行都要等下一次 50ms 超时，日志会被
+        # 逐行"慢放"，导出完成信号也会被跟着拖后一两秒。
+        handle(*first)
+        for item in _drain(lines):
+            handle(*item)
 
     # 进程已退出但读取线程可能还没把管道尾部的数据入队，稍等再排空，避免丢失最后的进度/日志
     t_out.join(timeout=0.5)
     t_err.join(timeout=0.5)
-    for raw in _drain(out_lines):
-        line = raw.decode("utf-8", errors="replace").strip()
-        if line.startswith("progress="):
-            flush_progress()
-            progress_state.clear()
-        elif "=" in line:
-            k, _, v = line.partition("=")
-            progress_state[k.strip()] = v.strip()
-    for raw in _drain(err_lines):
-        text = raw.decode("utf-8", errors="replace").rstrip()
-        if text:
-            on_log(text)
+    for item in _drain(lines):
+        handle(*item)
 
     if not cancelled:
         flush_progress()

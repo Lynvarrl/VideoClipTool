@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 
@@ -342,6 +343,36 @@ class TestRunFfmpeg:
         assert code == 0
         assert not cancelled
         assert progress and max(progress) >= 0.5
+
+    def test_burst_stderr_not_delayed_by_poll_timeout(self):
+        """回归：子进程瞬间退出并吐出成批 stderr 日志时，不能被逐行"慢放"。
+
+        旧实现每轮循环先阻塞等 stdout 50ms、且每轮只取一行 stderr；ffmpeg
+        流复制 0.07 秒跑完后，几十行日志要一行一行等超时，导出完成提示
+        被拖后一两秒。这里用一个立刻退出的假进程（40 行 stderr）复现。
+        """
+        n = 40
+        script = (
+            "import sys\n"
+            f"n = {n}\n"
+            "for i in range(n):\n"
+            "    sys.stderr.write(f'log line {i}\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.write('out_time_us=1000000\\nprogress=continue\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        logs = []
+        progress = []
+        t0 = time.monotonic()
+        code, cancelled = run_ffmpeg(
+            [sys.executable, "-c", script], 1_000, threading.Event(),
+            progress.append, logs.append,
+        )
+        elapsed = time.monotonic() - t0
+        assert code == 0 and not cancelled
+        assert logs == [f"log line {i}" for i in range(n)]
+        assert progress and progress[-1] == 1.0
+        assert elapsed < 0.8, f"日志排空耗时 {elapsed:.2f}s，疑似仍在逐行等超时"
 
     def test_cancel_terminates_process(self, tmp_path):
         cmd = self._encode_cmd(str(tmp_path / "c.mp4"), 300)
