@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 from PySide6.QtCore import QObject, QProcess, Signal
 
 from . import quality
@@ -22,7 +24,11 @@ from . import runlog
 
 
 class QualityWorker(QObject):
-    """一次画质分析 = 一个 QualityPipeline + 逐个 QProcess。"""
+    """一次画质分析 = 一个 QualityPipeline + 按步骤启动的 QProcess。
+
+    普通步骤只起一个进程；并行步骤（`step["parallel"]`，如同时跑同一窗口的
+    VMAF 与 SSIM）会同时起多个 QProcess，全部正常结束后再交回流水线。
+    """
 
     stage = Signal(str)              # 当前步骤标题
     progress = Signal(dict)          # {"stage","pct","eta_s","step_pct",...}
@@ -33,15 +39,11 @@ class QualityWorker(QObject):
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self._pipe: quality.QualityPipeline | None = None
-        self._proc: QProcess | None = None
+        self._jobs: list[dict] = []      # 当前步骤的并行子进程
         self._step: dict | None = None
         self._started = False
         self._cancelled = False
         self._finalized = False
-        self._buf = ""
-        self._cur: dict[str, str] = {}
-        self._stdout: list[str] = []
-        self._err_tail: list[str] = []
         self._result = None
 
     # ------------------------------------------------------------ 状态
@@ -67,10 +69,7 @@ class QualityWorker(QObject):
         self._started = True
         self._cancelled = False
         self._finalized = False
-        self._buf = ""
-        self._cur = {}
-        self._stdout = []
-        self._err_tail = []
+        self._jobs = []
         self._step = None
         self._result = None
 
@@ -107,9 +106,11 @@ class QualityWorker(QObject):
             return
         self._cancelled = True
         runlog.log("quality", "收到取消请求")
-        proc = self._proc
-        if proc is not None and proc.state() != QProcess.NotRunning:
-            proc.kill()          # finished 回调里按取消收尾
+        running = [j["proc"] for j in self._jobs
+                   if j["proc"].state() != QProcess.NotRunning]
+        if running:
+            for proc in running:
+                proc.kill()      # finished 回调里按取消收尾
             return
         self._finalize("cancelled")
 
@@ -129,55 +130,60 @@ class QualityWorker(QObject):
             return
 
         self._step = step
-        self._buf = ""
-        self._cur = {}
-        self._stdout = []
-        self._err_tail = []
-        title = step["title"]
-        self.stage.emit(title)
+        subs = step.get("parallel") or [step]
+        self._jobs = []
+        self.stage.emit(step["title"])
+
+        for sub in subs:
+            proc = QProcess(self)
+            proc.setProgram(sub["argv"][0])
+            proc.setArguments([str(a) for a in sub["argv"][1:]])
+            proc.setWorkingDirectory(str(pipe.workdir))
+            job = {"proc": proc, "sub": sub, "buf": "", "cur": {},
+                   "stdout": [], "err": [], "done": False}
+            proc.readyReadStandardOutput.connect(partial(self._on_stdout, proc))
+            proc.readyReadStandardError.connect(partial(self._on_stderr, proc))
+            proc.finished.connect(partial(self._on_finished, proc))
+            proc.errorOccurred.connect(partial(self._on_error, proc))
+            self._jobs.append(job)
+            runlog.log("quality", f"步骤：{sub['title']}")
+            proc.start()
         self._emit_progress(ended=False)
 
-        proc = QProcess(self)
-        proc.setProgram(step["argv"][0])
-        proc.setArguments([str(a) for a in step["argv"][1:]])
-        proc.setWorkingDirectory(str(pipe.workdir))
-        proc.readyReadStandardOutput.connect(self._on_stdout)
-        proc.readyReadStandardError.connect(self._on_stderr)
-        proc.finished.connect(self._on_finished)
-        proc.errorOccurred.connect(self._on_error)
-        self._proc = proc
-        runlog.log("quality", f"步骤：{title}")
-        proc.start()
+    def _job_for(self, proc: QProcess) -> dict | None:
+        for job in self._jobs:
+            if job["proc"] is proc:
+                return job
+        return None
 
-    def _on_stdout(self) -> None:
-        proc = self._proc
-        if proc is None:
+    def _on_stdout(self, proc: QProcess) -> None:
+        job = self._job_for(proc)
+        if job is None:
             return
         text = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
-        step = self._step or {}
-        if step.get("progress"):
-            self._buf += text
-            while "\n" in self._buf:
-                line, self._buf = self._buf.split("\n", 1)
+        if job["sub"].get("progress"):
+            job["buf"] += text
+            while "\n" in job["buf"]:
+                line, job["buf"] = job["buf"].split("\n", 1)
                 line = line.strip()
                 if "=" not in line:
                     continue
                 key, _, val = line.partition("=")
-                self._cur[key.strip()] = val.strip()
+                job["cur"][key.strip()] = val.strip()
                 self._emit_progress(ended=(key.strip() == "progress"))
         else:
-            self._stdout.append(text)
+            job["stdout"].append(text)
 
-    def _on_stderr(self) -> None:
-        proc = self._proc
-        if proc is None:
+    def _on_stderr(self, proc: QProcess) -> None:
+        job = self._job_for(proc)
+        if job is None:
             return
         text = bytes(proc.readAllStandardError()).decode("utf-8", "replace")
-        self._err_tail.append(text)
-        if len(self._err_tail) > 20:
-            self._err_tail = self._err_tail[-20:]
+        job["err"].append(text)
+        if len(job["err"]) > 20:
+            job["err"] = job["err"][-20:]
 
-    def _on_error(self, error) -> None:
+    def _on_error(self, proc: QProcess, error) -> None:
         if self._finalized:
             return
         if self._cancelled:
@@ -186,28 +192,41 @@ class QualityWorker(QObject):
         if error == QProcess.FailedToStart:
             self._fail("无法启动 ffmpeg / ffprobe，请检查工具路径设置")
 
-    def _on_finished(self, exit_code: int, status) -> None:
+    def _on_finished(self, proc: QProcess, exit_code: int, status) -> None:
         if self._finalized:
             return
         if self._cancelled:
             self._finalize("cancelled")
             return
-        step = self._step or {"title": "步骤", "handler": lambda _o: False}
-        title = step["title"]
+        job = self._job_for(proc)
+        if job is None:
+            return
+        title = job["sub"]["title"]
         if status == QProcess.CrashExit:
             self._fail(f"{title} 异常退出")
             return
         if exit_code != 0:
-            tail = "".join(self._err_tail).strip()[-400:]
+            tail = "".join(job["err"]).strip()[-400:]
             self._fail(f"{title} 失败（退出码 {exit_code}）"
                        + (f"：{tail}" if tail else ""))
+            return
+        job["done"] = True
+        if not all(j["done"] for j in self._jobs):
             return
 
         pipe = self._pipe
         if pipe is None:
             self._fail("内部错误：流水线已丢失")
             return
-        stdout = "".join(self._stdout)
+        step = self._step or {"title": "步骤", "handler": lambda _o: False}
+        jobs = self._jobs
+        self._jobs = []
+        for j in jobs:
+            self._discard_proc(j["proc"])
+        if step.get("parallel"):
+            stdout: str | list[str] = ["".join(j["stdout"]) for j in jobs]
+        else:
+            stdout = "".join(jobs[0]["stdout"])
         self._result = pipe.result
         cont = pipe.complete(step, stdout)
         if pipe.error:
@@ -217,6 +236,17 @@ class QualityWorker(QObject):
             self._finish_from_pipeline()
             return
         self._run_next()
+
+    @staticmethod
+    def _discard_proc(proc: QProcess) -> None:
+        try:
+            proc.readyReadStandardOutput.disconnect()
+            proc.readyReadStandardError.disconnect()
+            proc.finished.disconnect()
+            proc.errorOccurred.disconnect()
+        except (RuntimeError, TypeError):
+            pass
+        proc.deleteLater()
 
     # ------------------------------------------------------------ 收尾
     def _on_pipeline(self, stage: str, pct: float, eta_s) -> None:
@@ -230,9 +260,14 @@ class QualityWorker(QObject):
     def _emit_progress(self, ended: bool) -> None:
         pipe = self._pipe
         step = self._step or {}
-        expect = float(step.get("expect_s") or 0.0)
+        # 进度取「带 -progress 的那个子进程」（并行步骤里是 VMAF）
+        job = (next((j for j in self._jobs if j["sub"].get("progress")), None)
+               or (self._jobs[0] if self._jobs else None))
+        sub = job["sub"] if job else step
+        cur = job["cur"] if job else {}
+        expect = float(sub.get("expect_s") or 0.0)
         try:
-            out_us = int(self._cur.get("out_time_us", 0) or 0)
+            out_us = int(cur.get("out_time_us", 0) or 0)
         except ValueError:
             out_us = 0
         frac = (min(1.0, out_us / 1_000_000.0 / expect) if expect > 0 else 0.0)
@@ -240,12 +275,12 @@ class QualityWorker(QObject):
         idx = pipe.idx if pipe else 0
         pct = min(0.99, (idx + frac) / total)
         self.progress.emit({
-            "stage": step.get("title", ""),
+            "stage": sub.get("title", step.get("title", "")),
             "pct": pct,
             "step_pct": frac,
             "eta_s": (pipe.eta_s() if pipe else None),
             "out_time": out_us / 1_000_000.0,
-            "speed": self._cur.get("speed", ""),
+            "speed": cur.get("speed", ""),
             "ended": ended,
         })
 
@@ -270,8 +305,10 @@ class QualityWorker(QObject):
         if self._finalized:
             return
         self._finalized = True
-        proc = self._proc
-        if proc is not None:
+        jobs = self._jobs
+        self._jobs = []
+        for job in jobs:
+            proc = job["proc"]
             try:
                 proc.readyReadStandardOutput.disconnect()
                 proc.readyReadStandardError.disconnect()
@@ -283,7 +320,6 @@ class QualityWorker(QObject):
                 proc.kill()
                 proc.waitForFinished(2000)
             proc.deleteLater()
-            self._proc = None
         if kind == "cancelled":
             runlog.log("quality", "已取消")
             self.cancelled.emit()

@@ -102,6 +102,18 @@
 
 ### 变更（Changed）
 
+- **画质分析评分阶段提速：libvmaf 多线程 + VMAF/SSIM 并发（按设备核数自适应）**。
+  此前 libvmaf 滤镜用默认 `n_threads=0`（单线程打分）、同一窗口的 VMAF 与 SSIM
+  两个 ffmpeg 进程串行启动，24 线程机器上大部分核心空闲。现在：① VMAF 命令按
+  逻辑核数取一半、上限 8 传入 `n_threads`（实测 2560×1440@60fps 5s 窗口 VMAF
+  14s → 4.4s；24 线程上 8 线程与 12/16 线程持平甚至略快，小机器按一半收缩；
+  打分结果与单线程逐帧完全一致）；② 逻辑核数 ≥ 4 时同一窗口的 VMAF 与 SSIM
+  作为「并行步骤」同时执行（实测 5s 窗口单窗口 VMAF+SSIM 8.2s → 6.0s），
+  双核及以下设备自动退回串行，避免互相抢核；③ 老版本 ffmpeg 的 libvmaf
+  没有 `n_threads` 选项时自动检测并省略，命令构建函数新增可选 `threads` 参数。
+  实现：`QualityPipeline._append_parallel()` 产出 `step["parallel"]` 子命令组，
+  `QualityWorker` 同时管理多个 QProcess（取消时一并 kill），同步入口 `analyze()`
+  用 `_run_parallel()` 并发跑；预计整次分析从约 3.5 分钟降到 1 分多钟。
 - **移除写死的本机绝对路径**：旧压片工具迁移目录不再默认指向固定盘符，改为按
   `VIDEOCLIP_LEGACY_DIR` 环境变量或项目同级 `FFmpeg压片工具` 目录查找；测试中的旧文件
   对照复用同一查找逻辑（找不到自动跳过）；原型页与文档中的本机绝对路径改为相对路径或环境变量。

@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
@@ -112,11 +113,21 @@ VERIFY_WINDOW_COUNT = 5    # 全量模式下的时间轴核对窗口数
 VERIFY_WINDOW_DUR = 30.0
 PROBE_WINDOW_S = 0.35      # L3 探针取帧窗口：单帧与 framesync 起转不稳，取短窗口
 
+# 并行与线程（跨设备自适应）：
+# * libvmaf 的 n_threads 默认 0，是单线程打分；2560×1440@60fps 实测同一 2s 窗口
+#   单线程 5.94s → 8 线程 2.37s，12/16 线程不再更快（还和两个解码器抢核）。
+#   因此取逻辑核数的一半、上限 8；老版本 ffmpeg 没有 n_threads 选项时自动不加。
+# * 同一窗口的 VMAF 与 SSIM 两个进程互相独立，逻辑核数 ≥ 4 时并行跑，否则维持
+#   串行（双核/低配设备并发只会互相抢核，反而更慢）。
+LIBVMAF_MAX_THREADS = 8
+PARALLEL_SCORE_MIN_CPUS = 4
+
 HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 HDR_SPACES = {"bt2020", "bt2020nc", "bt2020c"}
 
 _FFMPEG_VERSION: str | None = None
 _LIBVMAF: bool | None = None
+_LIBVMAF_THREADS: bool | None = None
 
 
 # ---------------------------------------------------------------- 工具
@@ -237,6 +248,43 @@ def libvmaf_available() -> bool:
         except Exception:  # noqa: BLE001
             _LIBVMAF = False
     return _LIBVMAF
+
+
+def libvmaf_threads_supported() -> bool:
+    """本机 ffmpeg 的 libvmaf 滤镜是否带 n_threads 选项（旧版本没有）。"""
+    global _LIBVMAF_THREADS
+    if _LIBVMAF_THREADS is None:
+        _LIBVMAF_THREADS = False
+        try:
+            out = subprocess.run(
+                [FFMPEG, "-hide_banner", "-h", "filter=libvmaf"],
+                capture_output=True, text=True,
+                creationflags=CREATE_NO_WINDOW, encoding="utf-8",
+                errors="replace", timeout=20)
+            text = (out.stdout or "") + (out.stderr or "")
+            _LIBVMAF_THREADS = "n_threads" in text
+        except Exception:  # noqa: BLE001
+            _LIBVMAF_THREADS = False
+    return _LIBVMAF_THREADS
+
+
+def default_vmaf_threads(cpus: int | None = None) -> int:
+    """libvmaf 打分线程数：逻辑核数的一半、上限 8（跨设备自适应）。
+
+    成片与参考的两路解码器也要吃核，所以不给 libvmaf 全核；实测 24 线程机器上
+    8 线程与 12 线程持平，小机器按一半线性收缩。
+    """
+    if cpus is None:
+        cpus = os.cpu_count() or 2
+    cpus = max(1, int(cpus))
+    return max(1, min(LIBVMAF_MAX_THREADS, cpus // 2))
+
+
+def score_parallel_enabled(cpus: int | None = None) -> bool:
+    """是否把同一窗口的 VMAF 与 SSIM 两个评分进程并行执行。"""
+    if cpus is None:
+        cpus = os.cpu_count() or 1
+    return int(cpus) >= PARALLEL_SCORE_MIN_CPUS
 
 
 # ---------------------------------------------------------------- 缩放评价
@@ -439,20 +487,27 @@ def build_window_pts_command(path: str, start: float, dur: float) -> list[str]:
     ]
 
 
+def _vmaf_thread_option(threads: int | None) -> str:
+    """libvmaf 的 n_threads 选项片段；None 用设备自适应默认值，0 表示不加。"""
+    t = default_vmaf_threads() if threads is None else int(threads)
+    return f":n_threads={t}" if t > 0 else ""
+
+
 def build_vmaf_command(dist: str, ref: str, log_name: str = "vmaf.json",
                        n_subsample: int = DEFAULT_N_SUBSAMPLE,
                        model: str = DEFAULT_MODEL,
                        with_progress: bool = False,
                        scale: dict | None = None,
-                       decim: dict | None = None) -> list[str]:
+                       decim: dict | None = None,
+                       threads: int | None = None) -> list[str]:
     """全片 VMAF + PSNR 一次跑完。
 
     顺序锁死：第一个输入是失真（成片），第二个是参考（原始）。
     """
     log_name = _check_log_name(log_name)
     main = (f"libvmaf=log_fmt=json:log_path={log_name}"
-            f":n_subsample={int(n_subsample)}:model={model}"
-            f":feature=name=psnr")
+            f":n_subsample={int(n_subsample)}{_vmaf_thread_option(threads)}"
+            f":model={model}:feature=name=psnr")
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
     if with_progress:
         cmd += ["-progress", "pipe:1"]
@@ -470,12 +525,13 @@ def build_window_vmaf_command(dist: str, ref: str, start: float, dur: float,
                               model: str = DEFAULT_MODEL,
                               with_progress: bool = False,
                               scale: dict | None = None,
-                              decim: dict | None = None) -> list[str]:
+                              decim: dict | None = None,
+                              threads: int | None = None) -> list[str]:
     """窗口 VMAF：两侧 accurate seek 到同一时间点，只评 `dur` 秒。"""
     log_name = _check_log_name(log_name)
     main = (f"libvmaf=log_fmt=json:log_path={log_name}"
-            f":n_subsample={int(n_subsample)}:model={model}"
-            f":feature=name=psnr")
+            f":n_subsample={int(n_subsample)}{_vmaf_thread_option(threads)}"
+            f":model={model}:feature=name=psnr")
     cmd = [FFMPEG, "-hide_banner", "-nostats"]
     if with_progress:
         cmd += ["-progress", "pipe:1"]
@@ -1610,6 +1666,33 @@ def _run(argv: list[str], cwd: str | Path | None = None,
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
+def _run_parallel(argv_list: list[list[str]], cwd: str | Path | None = None,
+                  timeout: float | None = 600
+                  ) -> list[tuple[int, str, str]]:
+    """同时启动多条命令并分别等它们结束（同步入口的并行步骤用）。"""
+    def _one(argv: list[str]) -> tuple[int, str, str]:
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd) if cwd else None,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                creationflags=CREATE_NO_WINDOW, encoding="utf-8",
+                errors="replace")
+        except OSError as e:
+            return 127, "", str(e)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+            return 124, out or "", f"{err or ''}\n超时（{timeout:.0f}s）".strip()
+        return proc.returncode, out or "", err or ""
+
+    if not argv_list:
+        return []
+    with ThreadPoolExecutor(max_workers=len(argv_list)) as pool:
+        return list(pool.map(_one, argv_list))
+
+
 def probe_spec(path: str, cwd: str | Path | None = None
                ) -> tuple[VideoSpec, list[float]]:
     """读规格 + 全片逐帧 pts（长视频请改用窗口读取，见 QualityPipeline）。"""
@@ -2005,6 +2088,11 @@ class QualityPipeline:
         self._fm_tried: list[int] = []
         self._fm_pts: dict[int, dict] = {}
         self._fm_pos = 0
+        # 线程/并发能力按本机核数自适应：libvmaf 加线程；多核设备把同一窗口的
+        # VMAF 与 SSIM 并行跑，低配设备维持串行
+        self._vmaf_threads = (default_vmaf_threads()
+                              if libvmaf_threads_supported() else 0)
+        self.parallel_score = score_parallel_enabled()
         self._t0 = time.time()
         self._build()
 
@@ -2018,12 +2106,25 @@ class QualityPipeline:
             return None
         return self.steps[self.idx]
 
-    def complete(self, step: dict, stdout: str = "") -> bool:
-        """步骤进程正常结束后调用：跑 handler，返回是否还有下一步。"""
+    def complete(self, step: dict, stdout: str | list[str] = "") -> bool:
+        """步骤进程正常结束后调用：跑 handler，返回是否还有下一步。
+
+        并行步骤（`step["parallel"]`）的 stdout 是各子命令输出组成的列表，
+        按子步骤顺序逐个调用 handler。
+        """
         if self.done:
             return False
         try:
-            cont = step["handler"](stdout)
+            subs = step.get("parallel")
+            if subs:
+                outputs = (list(stdout) if isinstance(stdout, (list, tuple))
+                           else [stdout] * len(subs))
+                cont = True
+                for sub, out in zip(subs, outputs):
+                    if not sub["handler"](out):
+                        cont = False
+            else:
+                cont = step["handler"](stdout)
         except Exception as e:  # noqa: BLE001
             self.fail(f"{step['title']}：{e}")
             return False
@@ -2051,6 +2152,18 @@ class QualityPipeline:
         self.steps.append({"title": title, "argv": argv,
                            "progress": progress, "handler": handler,
                            "expect_s": float(expect_s)})
+
+    def _append_parallel(self, title: str, subs: list[dict]) -> None:
+        """把若干互不依赖的子命令合成一个并行步骤。
+
+        子步骤字段与单步相同（title / argv / progress / handler / expect_s）；
+        执行器同时启动它们，全部结束后按顺序把各自 stdout 交给 handler。
+        """
+        self.steps.append({"title": title, "parallel": subs,
+                           "argv": subs[0]["argv"],
+                           "progress": subs[0].get("progress", False),
+                           "handler": None,
+                           "expect_s": float(subs[0].get("expect_s", 0.0))})
 
     def _build(self) -> None:
         try:
@@ -2616,7 +2729,8 @@ class QualityPipeline:
                                               self.n, self.model,
                                               with_progress=True,
                                               scale=self._scale,
-                                              decim=self._decim)
+                                              decim=self._decim,
+                                              threads=self._vmaf_threads)
                 ssim_cmd = build_ssim_command(self.dist, self.ref, ssim_name,
                                               with_progress=True,
                                               scale=self._scale,
@@ -2625,7 +2739,7 @@ class QualityPipeline:
                 vmaf_cmd = build_window_vmaf_command(
                     self.dist, self.ref, w.start_s, w.dur_s, vmaf_name,
                     self.n, self.model, with_progress=True, scale=self._scale,
-                    decim=self._decim)
+                    decim=self._decim, threads=self._vmaf_threads)
                 ssim_cmd = build_window_ssim_command(
                     self.dist, self.ref, w.start_s, w.dur_s, ssim_name,
                     with_progress=True, scale=self._scale, decim=self._decim)
@@ -2634,12 +2748,26 @@ class QualityPipeline:
                      + ("·加密采样" if w.refine else ""))
             self._window_t0[w.index] = time.time()
             expect = (ref.duration if self._full else w.dur_s)
-            self._append(f"{title} VMAF", vmaf_cmd, True,
-                         lambda out, w=w, n=vmaf_name:
-                         self._on_window_vmaf(w, n), expect_s=expect)
-            self._append(f"{title} SSIM", ssim_cmd, True,
-                         lambda out, w=w, n=ssim_name:
-                         self._on_window_ssim(w, n), expect_s=expect)
+            vmaf_sub = {
+                "title": f"{title} VMAF", "argv": vmaf_cmd, "progress": True,
+                "expect_s": expect,
+                "handler": lambda out, w=w, n=vmaf_name:
+                self._on_window_vmaf(w, n),
+            }
+            ssim_sub = {
+                "title": f"{title} SSIM", "argv": ssim_cmd, "progress": True,
+                "expect_s": expect,
+                "handler": lambda out, w=w, n=ssim_name:
+                self._on_window_ssim(w, n),
+            }
+            if self.parallel_score:
+                # 多核设备：VMAF 与 SSIM 互相独立，同时跑（各写各的日志）
+                self._append_parallel(title, [vmaf_sub, ssim_sub])
+            else:
+                self._append(vmaf_sub["title"], vmaf_cmd, True,
+                             vmaf_sub["handler"], expect_s=expect)
+                self._append(ssim_sub["title"], ssim_cmd, True,
+                             ssim_sub["handler"], expect_s=expect)
             self._emit(f"评分：{title}",
                        self.progress_pct(), self.eta_s())
         if not self._pending_windows:
@@ -2929,6 +3057,21 @@ def analyze(dist_path: str, ref_path: str, workdir: str | Path,
         step = pipe.advance()
         if step is None:
             break
+        subs = step.get("parallel")
+        if subs:
+            results = _run_parallel([s["argv"] for s in subs],
+                                    cwd=pipe.workdir, timeout=None)
+            failed = next(((s, r) for s, r in zip(subs, results)
+                           if r[0] != 0), None)
+            if failed is not None:
+                sub, (code, _out, err) = failed
+                tail = err.strip()[-300:]
+                pipe.fail(f"{sub['title']} 失败（退出码 {code}）"
+                          + (f"：{tail}" if tail else ""))
+                break
+            if not pipe.complete(step, [r[1] for r in results]):
+                break
+            continue
         code, out, err = _run(step["argv"], cwd=pipe.workdir, timeout=None)
         if code != 0:
             tail = err.strip()[-300:]

@@ -72,6 +72,59 @@ def test_escape_filter_path_windows_drive():
         "E\\\\:/demo/x.json"
 
 
+def test_vmaf_threads_adapt_to_cpu_count_and_can_be_disabled():
+    assert quality.default_vmaf_threads(2) == 1
+    assert quality.default_vmaf_threads(4) == 2
+    assert quality.default_vmaf_threads(8) == 4
+    assert quality.default_vmaf_threads(16) == 8
+    assert quality.default_vmaf_threads(32) == 8     # 上限 8，更多线程不再收益
+
+    cmd = quality.build_vmaf_command("d.mp4", "r.mp4", threads=8)
+    assert "n_threads=8" in cmd[cmd.index("-lavfi") + 1]
+    cmd = quality.build_window_vmaf_command("d.mp4", "r.mp4", 120.0, 60.0,
+                                            "w.json", threads=4)
+    assert "n_threads=4" in cmd[cmd.index("-lavfi") + 1]
+    # 老版本 ffmpeg 没有 n_threads 选项时传 0 → 命令里不出现该参数
+    legacy = quality.build_vmaf_command("d.mp4", "r.mp4", threads=0)
+    assert "n_threads" not in legacy[legacy.index("-lavfi") + 1]
+
+
+def test_score_parallel_threshold():
+    assert quality.score_parallel_enabled(2) is False
+    assert quality.score_parallel_enabled(4) is True
+    assert quality.score_parallel_enabled() == ((os.cpu_count() or 1) >= 4)
+
+
+def test_run_parallel_runs_commands_concurrently(tmp_path):
+    import sys
+    import time
+
+    code = "import time; time.sleep(0.6); print('ok')"
+    t0 = time.time()
+    res = quality._run_parallel(
+        [[sys.executable, "-c", code], [sys.executable, "-c", code]],
+        cwd=tmp_path)
+    elapsed = time.time() - t0
+    assert [r[0] for r in res] == [0, 0]
+    assert all("ok" in r[1] for r in res)
+    assert elapsed < 1.15        # 串行至少 1.2s + 进程启动
+
+
+def test_pipeline_parallel_step_dispatches_handlers_in_order(tmp_path):
+    calls: list = []
+    pipe = quality.QualityPipeline("d.mkv", "r.mp4", tmp_path)
+    pipe.steps, pipe.idx = [], 0
+    step = {"title": "并行", "parallel": [
+        {"title": "甲", "argv": ["x"], "progress": False, "expect_s": 0.0,
+         "handler": lambda out: calls.append(("甲", out)) or True},
+        {"title": "乙", "argv": ["y"], "progress": False, "expect_s": 0.0,
+         "handler": lambda out: calls.append(("乙", out)) or True},
+    ]}
+    # 没有后续步骤时 complete 会走收尾（无评分 → 拒绝出分），这里只验证派发顺序
+    pipe.complete(step, ["out-a", "out-b"])
+    assert calls == [("甲", "out-a"), ("乙", "out-b")]
+
+
 def test_probe_command_seeks_both_inputs_equally():
     cmd = quality.build_probe_command("d.mp4", "r.mp4", 1.5, "probe_0.log")
     seeks = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-ss"]
@@ -724,6 +777,16 @@ def test_end_to_end_resume_reuses_finished_windows(clips, tmp_path):
                              resume=True)
     assert second.ok is True
     assert second.sampling["resumed_windows"] == 2
+
+
+def test_end_to_end_sampled_sequential_fallback(monkeypatch, clips, tmp_path):
+    """低配设备（核数不足）走串行两步，结果与并行路径一致。"""
+    monkeypatch.setattr(quality, "score_parallel_enabled", lambda *_: False)
+    result = quality.analyze(clips["long_dist"], clips["long_ref"], tmp_path,
+                             mode="sampled", window_count=2, window_dur=5.0)
+    assert result.ok is True
+    assert len(result.windows) == 2
+    assert result.vmaf is not None and result.ssim is not None
 
 
 # ============================================================ 开始前预估
