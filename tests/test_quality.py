@@ -997,6 +997,45 @@ def test_panel_persists_report_and_beside_file(qt_app, clips, tmp_path,
         panel.shutdown()
 
 
+def test_panel_running_analysis_not_retargeted_by_sync(qt_app, clips,
+                                                       tmp_path, monkeypatch,
+                                                       no_modal):
+    """分析进行中上方又压完一条视频：路径回写不能顶掉正在分析的输入对，
+    报告必须仍按本次成片的名字落盘。"""
+    from compressor import quality_panel as qp
+
+    monkeypatch.setattr(qp, "data_dir", lambda: tmp_path)
+    panel = qp.QualityPanel()
+    try:
+        panel.chk_auto.setChecked(True)
+        panel.cmb_mode.setCurrentIndex(1)          # 抽样
+        panel.sp_count.setValue(1)
+        panel.sp_dur.setValue(5)
+        panel.set_paths(clips["long_ref"], clips["long_dist"])
+        panel.start_analysis()
+        assert panel.is_running() is True
+
+        # 模拟上方新压完一条视频：压缩完成回调把新路径同步给面板并尝试自动分析
+        other_ref = tmp_path / "other_in.mp4"
+        other_dist = tmp_path / "other_out.mp4"
+        panel.set_paths(str(other_ref), str(other_dist))
+        assert panel.auto_analyze(str(other_ref), str(other_dist)) is False
+        assert Path(panel.ed_ref.text()) == Path(clips["long_ref"])
+        assert Path(panel.ed_dist.text()) == Path(clips["long_dist"])
+
+        assert _wait_until(lambda: not panel.is_running()) is True
+        dist = Path(clips["long_dist"])
+        assert dist.with_name(dist.stem + ".quality.txt").is_file()
+        assert not other_dist.with_name(
+            other_dist.stem + ".quality.txt").exists()
+        wd = panel._last_workdir
+        text = (wd / "report.txt").read_text(encoding="utf-8")
+        assert str(dist) in text
+        assert str(other_dist) not in text
+    finally:
+        panel.shutdown()
+
+
 def test_panel_auto_analyze_respects_checkbox(qt_app, clips, tmp_path,
                                               monkeypatch, no_modal):
     from compressor import quality_panel as qp

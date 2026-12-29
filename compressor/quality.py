@@ -1980,6 +1980,7 @@ class QualityPipeline:
         self.done = False
         self.error = ""
         self.result = QualityResult(ok=False, workdir=str(self.workdir),
+                                    ref_path=self.ref, dist_path=self.dist,
                                     ffmpeg_version=ffmpeg_version(),
                                     mode="rejected", compare=self.compare)
         self._scale: dict | None = None
@@ -3072,6 +3073,10 @@ def render_report(result: QualityResult) -> str:
 
     lines.append("")
     lines.append("文件信息")
+    if result.ref_path:
+        lines.append(f"  原始视频        {result.ref_path}")
+    if result.dist_path:
+        lines.append(f"  压缩后视频      {result.dist_path}")
     lines.append(f"  原始大小        {fmt_size(result.in_size)}")
     lines.append(f"  压缩后大小      {fmt_size(result.out_size)}")
     lines.append(f"  节省空间        {result.saved_ratio:.2f}%")

@@ -220,6 +220,9 @@ class QualityResult:
     # 口径区（必须与分数一起展示）
     ffmpeg_version: str = ""
     mode: str = "rejected"
+    # 本次分析的输入对：创建流水线时固定，之后界面怎么变都不影响落盘/报告
+    ref_path: str = ""
+    dist_path: str = ""
     workdir: str = ""
     raw_vmaf_path: str = ""
     raw_ssim_path: str = ""

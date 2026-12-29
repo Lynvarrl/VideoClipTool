@@ -70,6 +70,8 @@ class QualityPanel(QGroupBox):
         self.worker.cancelled.connect(self._on_cancelled)
         self._last_args: tuple[str, str] | None = None
         self._last_workdir: Path | None = None
+        # 本次运行锁定的输入对；运行期间界面/压缩完成回写都不能改变它
+        self._run_pair: tuple[str, str] | None = None
         self._manual_ref = False
         self._manual_dist = False
         self._preview: dict | None = None
@@ -203,7 +205,13 @@ class QualityPanel(QGroupBox):
 
     # -------------------------------------------------- 路径与预估
     def set_paths(self, ref: str, dist: str) -> None:
-        """由宿主页同步「输入/输出」路径；用户手动改过的输入框不覆盖。"""
+        """由宿主页同步「输入/输出」路径；用户手动改过的输入框不覆盖。
+
+        分析进行中不接收同步：此时面板锁定的就是本次分析的输入对，压缩完成
+        回写的新路径不能顶掉它（否则报告会按新成片的名字落盘）。
+        """
+        if self.worker.is_running():
+            return
         if ref and not self._manual_ref:
             self.ed_ref.setText(str(ref))
         if dist and not self._manual_dist:
@@ -350,9 +358,10 @@ class QualityPanel(QGroupBox):
         if resume and self._last_workdir is not None:
             workdir = self._last_workdir
         else:
-            workdir = data_dir() / "quality" / time.strftime("%Y%m%d-%H%M%S")
+            workdir = self._new_workdir()
         self._last_workdir = Path(workdir)
         self._last_args = (ref, dist)
+        self._run_pair = (ref, dist)
         self.progress.setValue(0)
         self.lbl_state.setText("分析中…")
         self.txt_report.setPlainText("正在分析…")
@@ -368,6 +377,17 @@ class QualityPanel(QGroupBox):
             self.lbl_state.setText("启动失败")
             self.txt_report.setPlainText(f"启动失败：{e}")
         self._sync_buttons()
+
+    def _new_workdir(self) -> Path:
+        """为一次新分析分配独立目录；同一秒内启动两次也不会共用目录。"""
+        base = data_dir() / "quality"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        cand = base / stamp
+        n = 1
+        while cand.exists():
+            cand = base / f"{stamp}-{n}"
+            n += 1
+        return cand
 
     def cancel_analysis(self) -> None:
         if self.worker.is_running():
@@ -435,7 +455,11 @@ class QualityPanel(QGroupBox):
                    f"已自动改用帧率对齐评价")
 
     def _persist_report(self, result) -> list[str]:
-        """把报告落盘：分析目录写 report.txt / report.json，可选另存到成片旁。"""
+        """把报告落盘：分析目录写 report.txt / report.json，可选另存到成片旁。
+
+        另存位置只认本次结果自带的成片路径（分析启动时锁定），
+        不读界面输入框——分析期间上面压完的新视频可能同步过路径。
+        """
         written: list[str] = []
         try:
             text = quality.render_report(result)
@@ -459,7 +483,9 @@ class QualityPanel(QGroupBox):
                 runlog.log("quality", f"写入报告失败：{e}")
 
         if self.chk_beside.isChecked():
-            dist = self.ed_dist.text().strip()
+            dist = (getattr(result, "dist_path", "") or "").strip()
+            if not dist and self._run_pair is not None:
+                dist = self._run_pair[1]
             if dist:
                 try:
                     p = Path(dist)
