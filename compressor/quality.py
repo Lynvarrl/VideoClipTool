@@ -86,6 +86,13 @@ NEIGHBOR_FILE_TAG = {-2: "prev2", -1: "prev", 0: "grid", 1: "next", 2: "next2"}
 # 某点各方向与最好方向相差 ≤ 该值即视为「该点分辨不出」（60fps 录屏相邻源帧
 # 本来就几乎一样、静态画面各方向完全相同，不能把「分不出来」当成「对不上」）。
 NEIGHBOR_TIE_EPS = 0.005
+# 严格模式（同帧率）的 L3：三方向内容比对 —— 成片同一帧分别对参考的
+# 「前一帧 / 同帧 / 后一帧」。看排名不看绝对分：重压缩会把三个方向的 SSIM
+# 一起拉低（旧的固定差阈值 p-b≥0.02 会把 cq38 这类重压缩成片误判成时间轴错位），
+# 但「成片帧与同时间帧最像」的相对关系不受压缩率影响。
+STRICT_PROBE_OFFSETS = (-1, 0, 1)
+STRICT_PROBE_FILE_TAG = {-1: "prev", 0: "grid", 1: "next"}
+STRICT_PROBE_LABELS = {-1: "参考前一帧", 0: "参考同帧", 1: "参考后一帧"}
 # 帧率对齐评价的探针点自适应：先用「关键帧活动度预扫」估计画面变化速度，
 # 每个等分时间段取活动度最高的时刻 —— 固定百分比探针可能整体落在静态/慢画面
 # 上（60fps 素材那里相邻源帧几乎一模一样，五个方向分辨不出）。
@@ -103,6 +110,7 @@ PTS_MARGIN_FWD = 25.0      # 向后余量
 TAIL_BACK_S = 5.0          # 末段 pts 读取回退秒数（测帧时间轴跨度用，seek 到末段读至文件尾）
 VERIFY_WINDOW_COUNT = 5    # 全量模式下的时间轴核对窗口数
 VERIFY_WINDOW_DUR = 30.0
+PROBE_WINDOW_S = 0.35      # L3 探针取帧窗口：单帧与 framesync 起转不稳，取短窗口
 
 HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 HDR_SPACES = {"bt2020", "bt2020nc", "bt2020c"}
@@ -150,6 +158,22 @@ def parse_clock_duration(value) -> float:
 def _norm_color(value: str) -> str:
     v = (value or "").strip().lower()
     return "" if v in ("unknown", "unspecified", "n/a") else v
+
+
+def _pix_fmt_key(spec: VideoSpec) -> tuple[str, str]:
+    """像素格式比较键：(基础格式, 有效色彩范围)。
+
+    `yuvj420p` 是「yuv420p + 全范围」的 JPEG 写法（ffmpeg 用 j 前缀表示隐含
+    range=pc），采样布局与 yuv420p 完全相同。归一后它与「yuv420p +
+    color_range=pc」视为同一种格式，避免同一格式的两种写法被误判为不一致；
+    其他格式按原样比较。
+    """
+    fmt = (spec.pix_fmt or "").strip().lower()
+    implied = ""
+    if fmt.startswith("yuvj"):
+        fmt = "yuv" + fmt[len("yuvj"):]
+        implied = "pc"
+    return fmt, implied or _norm_color(spec.color_range)
 
 
 def _frame_interval(spec: VideoSpec) -> float:
@@ -307,7 +331,8 @@ def _decim_vf(decim: dict | None, start: float) -> str:
     return decimate_filter(decim, start, int(decim.get("phase", 0)))
 
 
-def pair_graph(main: str, scale: dict | None = None, decim: str = "") -> str:
+def pair_graph(main: str, scale: dict | None = None, decim: str = "",
+               ref_offset: int = 0, ref_fps: float = 0.0) -> str:
     """拼 `[0:v][1:v]<main>` 滤镜图；需要时先缩放 / 抽帧对应一侧。
 
     顺序锁死不变：输入 0 = 失真（成片），输入 1 = 参考（原始）。
@@ -317,19 +342,31 @@ def pair_graph(main: str, scale: dict | None = None, decim: str = "") -> str:
     （mkv 1/1000、mp4 1/15360、原片 1/16000）。不归零的话 framesync 会按
     时间戳错配/补帧：实测 30fps 成片相位 1 时只出 347 帧、SSIM 0.889，
     归零后 348 帧、SSIM 0.974（按帧序一一配对）。
+
+    `ref_offset`：严格模式三方向探针用，让成片帧去对参考的「前/同/后」
+    一帧（逻辑偏移：-1 = 参考前一帧，+1 = 参考后一帧）。两侧 seek 时间保持
+    完全一致，只在滤镜图里把参考 PTS 反向平移：要配参考前一帧（offset=-1）
+    就把参考延后 +1 帧（``PTS + 1/(fps*TB)``）。不能用「参考单独 seek 平移
+    ±1 帧」：ffmpeg 9 的 framesync 在两侧 seek 起点相差几十微秒时会丢掉先到
+    一侧的首帧、自动重新对齐成同帧号，平移就被悄悄抵消；显式平移 PTS 才能
+    让三个方向真正比到不同的相邻帧。
     """
-    if not scale and not decim:
+    if not scale and not decim and not ref_offset:
         return f"[0:v][1:v]{main}"
     parts: list[str] = []
     dist_label, ref_label = "0:v", "1:v"
+    if ref_offset and ref_fps > 0:
+        parts.append(
+            f"[1:v]setpts=PTS+({-int(ref_offset)})/({ref_fps:.6g}*TB)[rs]")
+        ref_label = "rs"
     if scale and scale["side"] == "dist":
         w, h, flags = scale["width"], scale["height"], scale["flags"]
-        parts.append(f"[0:v]scale={w}:{h}:flags={flags}[s0]")
+        parts.append(f"[{dist_label}]scale={w}:{h}:flags={flags}[s0]")
         dist_label = "s0"
     if decim:
         parts.append(f"[{dist_label}]settb=AVTB,setpts=PTS-STARTPTS[ds]")
         dist_label = "ds"
-        parts.append(f"[1:v]{decim},settb=AVTB,setpts=PTS-STARTPTS[d1]")
+        parts.append(f"[{ref_label}]{decim},settb=AVTB,setpts=PTS-STARTPTS[d1]")
         ref_label = "d1"
     if scale and scale["side"] == "ref":
         w, h, flags = scale["width"], scale["height"], scale["flags"]
@@ -494,17 +531,35 @@ def build_window_ssim_command(dist: str, ref: str, start: float, dur: float,
 def build_probe_command(dist: str, ref: str, t: float,
                         log_name: str,
                         scale: dict | None = None,
-                        decim: dict | None = None) -> list[str]:
-    """L3 探针：两边 seek 到同一时间点，各取一帧算 SSIM。"""
+                        decim: dict | None = None,
+                        ref_offset: int = 0,
+                        ref_fps: float = 0.0) -> list[str]:
+    """L3 探针：两边 seek 到同一时间点，取短窗口逐帧算 SSIM。
+
+    不用 `-frames:v 1` 只取一帧：ffmpeg 9 的 framesync 在两侧时间基 / 像素
+    格式不同时（如 mkv 1/1000 对 mp4 1/16000、yuv420p 对 yuvj420p）单帧就
+    退出会来不及配对，日志为空但退出码仍是 0 —— 探针被记为「未取得有效
+    分数」而整次分析拒绝出分。给一个短窗口（`PROBE_WINDOW_S`）让 framesync
+    起转，日志里第一对就是最早对齐的帧；`parse_probe_score` 取第一行不变。
+    抽帧（`decim`，仅帧率对齐的退化路径）仍只取一帧：抽帧后窗口内不一定
+    选中帧。
+
+    `ref_offset` / `ref_fps`：严格模式三方向比对用。两侧仍 seek 到同一个
+    `t`，只在滤镜图里按 ``ref_offset`` 把参考相对成片平移（-1 = 成片帧对
+    参考前一帧，+1 = 对参考后一帧，见 `pair_graph`）。
+    """
     log_name = _check_log_name(log_name)
     ts = f"{max(0.0, float(t)):.4f}"
     cmd = [FFMPEG, "-hide_banner", "-nostats",
            "-ss", ts, "-i", str(dist), "-ss", ts, "-i", str(ref),
            "-lavfi", pair_graph(f"ssim=stats_file={log_name}", scale,
-                                _decim_vf(decim, t)),
-           "-frames:v", "1"]
+                                _decim_vf(decim, t),
+                                ref_offset=(0 if decim else ref_offset),
+                                ref_fps=ref_fps)]
     if decim:
-        cmd += ["-fps_mode", "passthrough"]
+        cmd += ["-frames:v", "1", "-fps_mode", "passthrough"]
+    else:
+        cmd += ["-t", f"{PROBE_WINDOW_S:.2f}"]
     cmd += ["-f", "null", "-"]
     return cmd
 
@@ -1144,6 +1199,86 @@ def judge_probe(times: list[float], probe_scores: list[float],
         f"探针中位数 {p:.3f} 接近错位基线 {b:.3f}，疑似时间轴错位")
 
 
+def judge_probe_strict(times: list[float],
+                       scores: dict[int, list[float]]) -> ProbeResult:
+    """严格模式（同帧率）的 L3：三方向内容比对（风险探测）。
+
+    每个探针点拿成片的同一帧去对参考的三个方向：``scores[-1]`` 参考前一帧、
+    ``scores[0]`` 同时间帧、``scores[1]`` 参考后一帧（严格模式成片帧率与
+    参考相同，不存在抽帧相位自由度，内容对应只该落在偏移 0）。
+
+    判定看排名不看绝对分：
+
+    * 每点取与最好方向相差 ≤ ``NEIGHBOR_TIE_EPS`` 的方向为候选（相邻帧几乎
+      一样 / 静态画面各方向相同，属「分辨不出」而非「对不上」）；
+    * 各点候选求交集：含 0 → pass（按时间网格同帧评分）；
+    * 交集不含 0（稳定指向 ±1，或各点指向互相矛盾）→ suspect：成片帧内容
+      相对时间戳错了一帧，或没有稳定的逐帧对应关系；
+    * 全部点三个方向都分辨不出 → pass + ``ambiguous=True``（画面过于静态，
+      时间轴已由 L2 验证）；
+    * 任一方向缺分 → failed。
+    """
+    offsets = STRICT_PROBE_OFFSETS
+    n = len(times)
+    res = ProbeResult(times=list(times), probe_scores=list(scores.get(0) or []),
+                      baseline_scores=[], verdict="failed", detail="",
+                      neighbor_prev=list(scores.get(-1) or []),
+                      neighbor_next=list(scores.get(1) or []))
+    if n == 0 or any(len(scores.get(off) or []) != n for off in offsets):
+        res.detail = "三方向探针未取得有效分数"
+        return res
+
+    medians = {off: _median(scores[off]) for off in offsets}
+    summary = " / ".join(
+        f"{STRICT_PROBE_LABELS[off]} {medians[off]:.3f}" for off in offsets)
+    candidates: list[set[int]] = []
+    for i in range(n):
+        vals = {off: scores[off][i] for off in offsets}
+        top = max(vals.values())
+        candidates.append({off for off, v in vals.items()
+                           if top - v <= NEIGHBOR_TIE_EPS})
+    common = set(offsets)
+    for cand in candidates:
+        common &= cand
+    blind_all = all(len(c) == len(offsets) for c in candidates)
+    any_tie = any(len(c) > 1 for c in candidates)
+
+    if 0 in common:
+        res.verdict = "pass"
+        res.content_offset = 0
+        if blind_all:
+            res.ambiguous = True
+            res.detail = (
+                f"三方向比对（{summary}）：每个点三个方向之差都在 "
+                f"{NEIGHBOR_TIE_EPS:.3f} 以内（画面过于静态，分不出相邻帧），"
+                f"按时间网格同帧评分")
+        else:
+            res.ambiguous = any_tie
+            extra = "" if common == {0} else f"，候选交集 {_offsets_text(common)}"
+            res.detail = (
+                f"三方向比对（{summary}）：成片帧对应参考同帧"
+                f"（偏移 +0{extra}）")
+        return res
+
+    res.verdict = "suspect"
+    if not common:
+        res.detail = (
+            f"三方向比对（{summary}）：各探针点最匹配的参考帧方向互相矛盾"
+            f"（候选交集为空）—— 成片帧与参考帧没有稳定的逐帧对应关系")
+        return res
+    if len(common) == 1:
+        off = next(iter(common))
+        res.detail = (
+            f"三方向比对（{summary}）：成片帧更像是"
+            f"{STRICT_PROBE_LABELS[off]}（偏移 {off:+d}），而不是同时间帧 —— "
+            f"成片帧内容相对时间戳错位")
+    else:
+        res.detail = (
+            f"三方向比对（{summary}）：候选方向交集 {_offsets_text(common)} "
+            f"排除了同时间帧（0）—— 成片帧与参考帧没有稳定的逐帧对应关系")
+    return res
+
+
 def _neighbor_medians_text(medians: dict[int, float]) -> str:
     return " / ".join(f"{off:+d} 源帧 {medians[off]:.3f}" for off in NEIGHBOR_OFFSETS)
 
@@ -1337,8 +1472,17 @@ def evaluate_precheck(ref: VideoSpec, dist: VideoSpec,
                 notes.append(
                     f"本次为缩放评价（{COMPARE_LABELS.get(compare, compare)}），"
                     f"分数不可与严格模式的结果直接比较")
-        add("L1", "pix_fmt", "像素格式一致", ref.pix_fmt == dist.pix_fmt,
-            f"原始 {ref.pix_fmt or '未知'}，成片 {dist.pix_fmt or '未知'}")
+        ref_pf, dist_pf = _pix_fmt_key(ref), _pix_fmt_key(dist)
+        pix_ok = ref_pf == dist_pf
+        pix_detail = f"原始 {ref.pix_fmt or '未知'}，成片 {dist.pix_fmt or '未知'}"
+        if (ref.pix_fmt or "").strip().lower() != (dist.pix_fmt or "").strip().lower():
+            if pix_ok:
+                pix_detail += ("（yuvj 前缀只表示全范围，与同布局的 yuv 写法等价："
+                               f"基础格式 {ref_pf[0]}，范围 {ref_pf[1] or '未知'}）")
+            elif ref_pf[0] == dist_pf[0]:
+                pix_detail += (f"（基础格式相同，但色彩范围不同：原始 "
+                               f"{ref_pf[1] or '未知'}，成片 {dist_pf[1] or '未知'}）")
+        add("L1", "pix_fmt", "像素格式一致", pix_ok, pix_detail)
         if compare == COMPARE_FRAME_MATCH:
             fm = plan_frame_match(compare, ref, dist) or {}
             add("L1", "fps", "帧率可对齐", bool(fm.get("ok")),
@@ -1547,25 +1691,45 @@ def plan_preview(dist_path: str, ref_path: str, *, mode: str = "auto",
 
 def run_probe(dist: str, ref: str, spec: VideoSpec,
               workdir: str | Path, decim: dict | None = None) -> ProbeResult:
-    """跑完 L3 探针与基线，返回判定结果。"""
+    """跑完 L3 探针并返回判定结果。
+
+    默认走严格模式的三方向内容比对（成片帧对参考前一帧 / 同帧 / 后一帧，
+    按排名判定）；传入 `decim` 的旧退化路径仍走单帧 + 错位基线。
+    """
     workdir = Path(workdir)
     times = probe_times(spec)
-    probe_scores: list[float] = []
-    baseline_scores: list[float] = []
+    if decim:
+        probe_scores: list[float] = []
+        baseline_scores: list[float] = []
+        for i, t in enumerate(times):
+            pname, bname = f"probe_{i}.log", f"baseline_{i}.log"
+            code, _, _ = _run(build_probe_command(dist, ref, t, pname,
+                                                  decim=decim),
+                              cwd=workdir, timeout=120)
+            score = parse_probe_score(workdir / pname) if code == 0 else None
+            if score is not None:
+                probe_scores.append(score)
+            code, _, _ = _run(build_baseline_command(ref, t, bname, decim=decim),
+                              cwd=workdir, timeout=120)
+            bscore = parse_probe_score(workdir / bname) if code == 0 else None
+            if bscore is not None:
+                baseline_scores.append(bscore)
+        return judge_probe(times, probe_scores, baseline_scores)
+
+    scores: dict[int, list[float]] = {off: [] for off in STRICT_PROBE_OFFSETS}
+    fps = spec.fps if spec.fps > 0 else 0.0
     for i, t in enumerate(times):
-        pname, bname = f"probe_{i}.log", f"baseline_{i}.log"
-        code, _, _ = _run(build_probe_command(dist, ref, t, pname,
-                                              decim=decim),
-                          cwd=workdir, timeout=120)
-        score = parse_probe_score(workdir / pname) if code == 0 else None
-        if score is not None:
-            probe_scores.append(score)
-        code, _, _ = _run(build_baseline_command(ref, t, bname, decim=decim),
-                          cwd=workdir, timeout=120)
-        bscore = parse_probe_score(workdir / bname) if code == 0 else None
-        if bscore is not None:
-            baseline_scores.append(bscore)
-    return judge_probe(times, probe_scores, baseline_scores)
+        for off in STRICT_PROBE_OFFSETS:
+            tag = STRICT_PROBE_FILE_TAG[off]
+            name = f"probe_{tag}_{i}.log"
+            code, _, _ = _run(
+                build_probe_command(dist, ref, t, name,
+                                    ref_offset=off, ref_fps=fps),
+                cwd=workdir, timeout=120)
+            score = parse_probe_score(workdir / name) if code == 0 else None
+            if score is not None:
+                scores[off].append(score)
+    return judge_probe_strict(times, scores)
 
 
 def run_probe_neighbors(dist: str, ref: str, ref_spec: VideoSpec,
@@ -2289,21 +2453,23 @@ class QualityPipeline:
                     False,
                     lambda out, i=i: self._on_probe_calib(i, out))
             else:
-                self._append(f"内容探针 {i + 1}/{total}",
-                             build_probe_command(self.dist, self.ref, t,
-                                                 f"probe_{i}.log",
-                                                 scale=self._scale,
-                                                 decim=self._decim),
-                             False,
-                             lambda out, i=i: self._on_probe(f"probe_{i}.log",
-                                                             "probe_scores"))
-                self._append(f"错位基线 {i + 1}/{total}",
-                             build_baseline_command(self.ref, t,
-                                                    f"baseline_{i}.log",
-                                                    decim=self._decim),
-                             False,
-                             lambda out, i=i: self._on_probe(f"baseline_{i}.log",
-                                                             "baseline_scores"))
+                # 严格模式（同帧率）：三方向内容比对 —— 成片同一帧分别对
+                # 参考的前一帧 / 同帧 / 后一帧（参考侧 seek 平移 ±1 帧）。
+                # 判定看排名（同帧最高）而不是绝对分：重压缩会把三方向的
+                # SSIM 一起拉低，旧的固定差阈值会把重压缩成片误判成错位。
+                ref_fps = ref.fps
+                for off in STRICT_PROBE_OFFSETS:
+                    tag = STRICT_PROBE_FILE_TAG[off]
+                    log_name = f"probe_{tag}_{i}.log"
+                    self._append(
+                        f"内容探针（{STRICT_PROBE_LABELS[off]}）{i + 1}/{total}",
+                        build_probe_command(self.dist, self.ref, t,
+                                            log_name, scale=self._scale,
+                                            decim=self._decim,
+                                            ref_offset=off, ref_fps=ref_fps),
+                        False,
+                        lambda out, off=off, log_name=log_name:
+                        self._on_probe_offset(log_name, off))
         if total == 0:
             return self._after_probes()
         return True
@@ -2365,10 +2531,10 @@ class QualityPipeline:
                 self._data.get("probe_offset_scores", {}))
             title = "内容探针（邻帧五方向比对）"
         else:
-            probe = judge_probe(self._data.get("probe_times", []),
-                                self._data.get("probe_scores", []),
-                                self._data.get("baseline_scores", []))
-            title = "内容探针（风险探测）"
+            probe = judge_probe_strict(
+                self._data.get("probe_times", []),
+                self._data.get("probe_offset_scores", {}))
+            title = "内容探针（三方向比对）"
         base: PrecheckResult = self._data["l1l2"]
         checks = list(base.checks)
         checks.append(CheckItem("L3", "probe", title,
@@ -2376,8 +2542,14 @@ class QualityPipeline:
         ok = probe.verdict == "pass"
         notes = list(base.notes)
         if ok and probe.ambiguous:
-            notes.append("内容探针：部分/全部探针点相邻源帧得分接近（分辨不出"
-                         "方向），已按候选集交集判定、按时间网格相位评分；详见预检明细")
+            if neighbors:
+                notes.append(
+                    "内容探针：部分/全部探针点相邻源帧得分接近（分辨不出"
+                    "方向），已按候选集交集判定、按时间网格相位评分；详见预检明细")
+            else:
+                notes.append(
+                    "内容探针：部分/全部探针点相邻参考帧得分接近（分辨不出"
+                    "方向），已按三方向排名判定为对应同帧；详见预检明细")
         pre = PrecheckResult(
             ok=ok, mode=(self.compare if ok else "rejected"),
             code="" if ok else "probe",

@@ -76,7 +76,51 @@ def test_probe_command_seeks_both_inputs_equally():
     cmd = quality.build_probe_command("d.mp4", "r.mp4", 1.5, "probe_0.log")
     seeks = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-ss"]
     assert seeks == ["1.5000", "1.5000"]
-    assert "-frames:v" in cmd
+    # 单帧（-frames:v 1）在两侧时间基/像素格式不同时会被 framesync 吞成空日志，
+    # 改为短窗口取帧；抽帧（decim）退化路径仍保留单帧
+    assert "-frames:v" not in cmd
+    assert cmd[cmd.index("-t") + 1] == f"{quality.PROBE_WINDOW_S:.2f}"
+    dec = quality.build_probe_command("d.mp4", "r.mp4", 1.5, "probe_0.log",
+                                      decim={"k": 2, "phase": 0, "ref_fps": 30.0})
+    assert "-frames:v" in dec
+    # 三方向比对：参考侧不单独 seek（会被 framesync 悄悄重新对齐），
+    # 而是两侧同一 seek、在滤镜图里平移参考 PTS ±1 帧
+    shifted = quality.build_probe_command("d.mp4", "r.mp4", 1.5,
+                                          "probe_prev_0.log",
+                                          ref_offset=-1, ref_fps=30.0)
+    seeks = [shifted[i + 1] for i, a in enumerate(shifted) if a == "-ss"]
+    assert seeks == ["1.5000", "1.5000"]
+    lavfi = shifted[shifted.index("-lavfi") + 1]
+    # 逻辑 offset=-1（参考前一帧）＝ 参考 PTS 延后 +1 帧
+    assert "setpts=PTS+(1)/(30*TB)" in lavfi
+
+
+def test_run_probe_strict_with_mixed_timebase_and_yuvj(tmp_path):
+    """回归：mkv(1/1000)+yuv420p 对 mp4(1/16000)+yuvj420p，探针不再空日志。
+
+    旧命令 `-frames:v 1` 下 framesync 来不及配对，退出码 0 但日志为空，
+    5 个探针点缺分 → 整次分析被判「探针未取得有效分数」。
+    """
+    if not _ffmpeg_ok():
+        pytest.skip("未找到 ffmpeg")
+    ref = tmp_path / "ref.mp4"
+    dist = tmp_path / "dist.mkv"
+    _gen(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=60:duration=2",
+          "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+          "-pix_fmt", "yuvj420p", "-color_range", "pc"], ref)
+    _gen(["-i", str(ref), "-vf", "scale=in_range=full:out_range=limited",
+          "-c:v", "libx264", "-preset", "ultrafast",
+          "-crf", "30", "-pix_fmt", "yuv420p"], dist)
+    ref_spec = quality.quick_spec(str(ref))
+    dist_spec = quality.quick_spec(str(dist))
+    assert ref_spec.pix_fmt == "yuvj420p"
+    assert dist_spec.pix_fmt == "yuv420p"
+    res = quality.run_probe(str(dist), str(ref), ref_spec, tmp_path)
+    n_times = len(quality.probe_times(ref_spec))
+    assert len(res.probe_scores) == n_times
+    assert len(res.neighbor_prev) == n_times
+    assert len(res.neighbor_next) == n_times
+    assert res.verdict != "failed"
 
 
 def test_baseline_command_uses_single_input_and_adjacent_frames():
@@ -174,6 +218,67 @@ def test_judge_probe_failed_without_scores():
     assert r.verdict == "failed"
 
 
+def _strict_scores(prev, grid, nxt):
+    return {-1: list(prev), 0: list(grid), 1: list(nxt)}
+
+
+def test_judge_probe_strict_aligned_passes():
+    """成片帧与参考同帧最像（哪怕绝对分因重压缩很低）→ pass。"""
+    # cq38 实测量级：同帧 0.97 / 0.954，相邻帧都明显更低
+    r = quality.judge_probe_strict(
+        [1.0, 2.0, 3.0],
+        _strict_scores([0.948, 0.961, 0.932],
+                       [0.971, 0.978, 0.954],
+                       [0.933, 0.951, 0.932]))
+    assert r.verdict == "pass"
+    assert r.content_offset == 0
+    assert r.probe_scores == [0.971, 0.978, 0.954]
+
+
+def test_judge_probe_strict_rejects_shifted_content():
+    """成片帧稳定更像参考后一帧 → suspect（严格模式没有相位自由度）。"""
+    r = quality.judge_probe_strict(
+        [1.0, 2.0, 3.0],
+        _strict_scores([0.92, 0.93, 0.91],
+                       [0.94, 0.95, 0.93],
+                       [0.98, 0.99, 0.97]))
+    assert r.verdict == "suspect"
+    assert "参考后一帧" in r.detail
+
+
+def test_judge_probe_strict_rejects_contradictory_points():
+    r = quality.judge_probe_strict(
+        [1.0, 2.0, 3.0],
+        _strict_scores([0.99, 0.90, 0.92],
+                       [0.94, 0.98, 0.92],
+                       [0.92, 0.90, 0.99]))
+    assert r.verdict == "suspect"
+
+
+def test_judge_probe_strict_static_content_passes_ambiguous():
+    vals = [0.995, 0.996]
+    r = quality.judge_probe_strict(
+        [1.0, 2.0], _strict_scores(vals, vals, vals))
+    assert r.verdict == "pass"
+    assert r.ambiguous is True
+
+
+def test_judge_probe_strict_tolerates_single_frame_tie():
+    """个别点相邻帧几乎一样（并列）不拒绝：候选集交集仍含 0。"""
+    r = quality.judge_probe_strict(
+        [1.0, 2.0],
+        _strict_scores([0.99, 0.93],
+                       [0.995, 0.97],
+                       [0.994, 0.93]))
+    assert r.verdict == "pass"
+    assert r.ambiguous is True
+
+
+def test_judge_probe_strict_failed_without_all_directions():
+    r = quality.judge_probe_strict([1.0, 2.0], _strict_scores([0.9], [0.97], [0.9, 0.9]))
+    assert r.verdict == "failed"
+
+
 # ============================================================ 预检判定
 def _spec(**kw) -> VideoSpec:
     base = dict(path="x.mp4", width=640, height=360, pix_fmt="yuv420p",
@@ -218,6 +323,30 @@ def test_precheck_rejects_mismatch(field, value, code):
     assert pre.mode == "rejected"
     assert pre.code == code
     assert pre.reasons
+
+
+def test_precheck_treats_yuvj_full_range_as_same_layout():
+    """yuvj420p 是「yuv420p + 全范围」的写法：与 yuv420p/pc 视为同一格式。"""
+    ref = _spec(pix_fmt="yuvj420p", color_range="pc")
+    dist = _spec(pix_fmt="yuv420p", color_range="pc")
+    pre = quality.evaluate_precheck(ref, dist, _pts(), _pts(),
+                                    probe=_pass_probe())
+    assert pre.ok is True
+    assert pre.mode == "strict"
+    pf = [c for c in pre.checks if c.name == "pix_fmt"][0]
+    assert pf.ok is True
+    assert "yuvj" in pf.detail and "等价" in pf.detail
+
+
+def test_precheck_yuvj_vs_untagged_yuv_still_rejects():
+    """写法归一不绕过范围差异：成片未标注范围（惯例按受限解读）仍判不一致。"""
+    ref = _spec(pix_fmt="yuvj420p", color_range="pc")
+    dist = _spec(pix_fmt="yuv420p", color_range="")
+    pre = quality.evaluate_precheck(ref, dist, _pts(), _pts(),
+                                    probe=_pass_probe())
+    assert pre.ok is False
+    assert pre.code == "pix_fmt"
+    assert any("色彩范围不同" in r for r in pre.reasons)
 
 
 def test_precheck_tolerates_small_count_mismatch_with_note():
