@@ -408,10 +408,13 @@ def _report_video_duration(report: dict[str, Any] | None) -> float | None:
 
 
 def _report_paths(report: dict[str, Any] | None,
-                  plan: dict[str, Any] | None) -> tuple[str, str, list[str]]:
+                  plan: dict[str, Any] | None
+                  ) -> tuple[str, str, list[str], bool, bool]:
     warnings: list[str] = []
     dist_path = None
     ref_path = None
+    dist_placeholder = False
+    ref_placeholder = False
     if isinstance(report, dict):
         if report.get("dist_path"):
             dist_path = str(report["dist_path"])
@@ -432,11 +435,38 @@ def _report_paths(report: dict[str, Any] | None,
                     dist_path = paths[1] if len(paths) > 1 else paths[0]
     if not dist_path:
         dist_path = "dist.mp4"
+        dist_placeholder = True
         warnings.append("未找到旧 report/plan 的 dist_path，复核命令使用占位文件名 dist.mp4")
     if not ref_path:
         ref_path = "ref.mp4"
+        ref_placeholder = True
         warnings.append("未找到旧 report/plan 的 ref_path，复核命令使用占位文件名 ref.mp4")
-    return dist_path, ref_path, warnings
+    return dist_path, ref_path, warnings, dist_placeholder, ref_placeholder
+
+
+def _recheck_placeholder_warning(dist_placeholder: bool,
+                                 ref_placeholder: bool) -> str | None:
+    names = []
+    if dist_placeholder:
+        names.append("dist.mp4")
+    if ref_placeholder:
+        names.append("ref.mp4")
+    if not names:
+        return None
+    return (
+        f"缺少真实 {' / '.join(names)} 路径，以下复核命令使用占位文件名"
+        f" {' / '.join(names)}；执行前必须替换为真实路径（仅生成与校验字符串，未执行 ffmpeg）"
+    )
+
+
+def _stamp_recheck_metadata(recheck: dict[str, Any],
+                            candidates: Sequence[dict[str, Any]],
+                            dist_placeholder: bool,
+                            ref_placeholder: bool) -> None:
+    recheck["candidate_pool_size"] = len(candidates)
+    warning = _recheck_placeholder_warning(dist_placeholder, ref_placeholder)
+    if warning:
+        recheck["placeholder_warning"] = warning
 
 
 def load_batch(batch: Path, *, label: str, opts: argparse.Namespace,
@@ -510,7 +540,8 @@ def load_batch(batch: Path, *, label: str, opts: argparse.Namespace,
             warnings.append(
                 f"win_{log.index}: 重复 frameNum 异常，默认不进入全局统计")
 
-    dist_path, ref_path, path_warnings = _report_paths(report, plan)
+    dist_path, ref_path, path_warnings, dist_placeholder, ref_placeholder = \
+        _report_paths(report, plan)
     warnings.extend(path_warnings)
     duration = _report_video_duration(report)
     if duration is None:
@@ -540,6 +571,8 @@ def load_batch(batch: Path, *, label: str, opts: argparse.Namespace,
         "warnings": warnings,
         "dist_path": dist_path,
         "ref_path": ref_path,
+        "dist_path_placeholder": dist_placeholder,
+        "ref_path_placeholder": ref_placeholder,
         "video_duration_s": float(duration or 0.0),
         "model": str(model),
         "report_present": isinstance(report, dict),
@@ -892,20 +925,25 @@ def analyze_batch(
         for w in windows if w["status"] == qr.STATUS_INVALID
     ]
 
-    # 复核命令：合并全局 Top 与 refine/local Top 后按当前排序规则取最严重事件
+    # 复核命令：候选池使用完整事件集（不受 --top-n 榜单截断影响），
+    # 按当前排序规则合并后由 build_recheck_commands 剔除 boundary/static 并取段。
     candidates: list[dict[str, Any]] = list(
-        events_result.get("global_top_events", []))
+        events_result.get("global_events", []))
     for block in events_result.get("refine_local", []):
-        candidates.extend(block.get("top_events", []))
+        candidates.extend(block.get("events", []))
     candidates = qr.sort_low_events(
         candidates, diag_cfg.event_sort,
-        qbve_threshold=diag_cfg.qbve_thresholds[0])
+        qbve_threshold=qr.QBVE_SORT_THRESHOLD)
     recheck_dir = Path("recheck")  # 占位，实际输出路径由 process 阶段替换
     recheck = qr.build_recheck_commands(
         events_result, video_duration_s=loaded["video_duration_s"],
         dist_path=loaded["dist_path"], ref_path=loaded["ref_path"],
         output_dir=recheck_dir, model=loaded["model"], config=diag_cfg,
         events=candidates)
+    _stamp_recheck_metadata(
+        recheck, candidates,
+        bool(loaded.get("dist_path_placeholder")),
+        bool(loaded.get("ref_path_placeholder")))
 
     analysis = {
         "schema_version": SCHEMA_VERSION,
@@ -933,6 +971,8 @@ def analyze_batch(
         "recheck_candidates": candidates,
         "dist_path": loaded["dist_path"],
         "ref_path": loaded["ref_path"],
+        "dist_path_placeholder": bool(loaded.get("dist_path_placeholder")),
+        "ref_path_placeholder": bool(loaded.get("ref_path_placeholder")),
         "video_duration_s": loaded["video_duration_s"],
         "model": loaded["model"],
     }
@@ -1068,7 +1108,9 @@ def frame_diagnostics_rows(
 
 
 def events_csv(events_result: dict[str, Any],
-               thresholds: Sequence[float]) -> tuple[list[str], list[dict[str, Any]]]:
+               thresholds: Sequence[float],
+               present_fields: Sequence[str] | set[str] | None = None
+               ) -> tuple[list[str], list[dict[str, Any]]]:
     rows = qr.events_csv_rows(events_result)
     if rows:
         headers = list(rows[0].keys())
@@ -1082,14 +1124,20 @@ def events_csv(events_result: dict[str, Any],
         col = qr._qbve_column_name(float(t))
         if col not in headers:
             headers.append(col)
+    present = None if present_fields is None else set(present_fields)
     for metric in qr.EVENT_METRIC_KEYS:
+        if present is not None and metric not in present:
+            continue
         for suffix in ("mean", "min"):
             col = f"{metric}_{suffix}"
             if col not in headers:
                 headers.append(col)
-    for key in ("motion2", "motion_sad"):
+    for stat_name, field in (("motion2", "integer_motion2"),
+                             ("motion_sad", "motion_sad_score")):
+        if present is not None and field not in present:
+            continue
         for suffix in ("mean", "min", "max"):
-            col = f"{key}_{suffix}"
+            col = f"{stat_name}_{suffix}"
             if col not in headers:
                 headers.append(col)
     return headers, rows
@@ -1290,14 +1338,22 @@ def _window_scope_text(scope: str) -> str:
     }.get(scope, scope)
 
 
-def _metric_cell(metric_stats: dict[str, Any] | None) -> str:
+def _metric_cell(metric_stats: dict[str, Any] | None,
+                 metric: str | None = None) -> str:
     if not metric_stats or metric_stats.get("n", 0) == 0:
         return "—"
-    return (
+    text = (
         f"N={metric_stats.get('n')} "
         f"mean={_fmt(metric_stats.get('mean'), 4)} "
         f"min={_fmt(metric_stats.get('min'), 4)} "
+        f"P1={_fmt(metric_stats.get('p1'), 4)} "
         f"P5={_fmt(metric_stats.get('p5'), 4)}")
+    if metric == "vmaf":
+        nonpos = metric_stats.get("harmonic_nonpositive")
+        text += (
+            f" harmonic_mean={_fmt(metric_stats.get('harmonic_mean'), 4)}"
+            f" harmonic_nonpositive={nonpos if nonpos is not None else '—'}")
+    return text
 
 
 def _quadrant_table(stats: dict[str, Any], thresholds: Sequence[float]
@@ -1313,14 +1369,17 @@ def _quadrant_table(stats: dict[str, Any], thresholds: Sequence[float]
     for key, q in (stats.get("quadrants") or {}).items():
         row = [q.get("label", key), q.get("n_frames", 0)]
         for metric in metrics:
-            row.append(_metric_cell((q.get("metrics") or {}).get(metric)))
+            row.append(_metric_cell((q.get("metrics") or {}).get(metric), metric))
         qbve = (stats.get("qbve_by_quadrant") or {}).get(key) or {}
         for t in thresholds:
             row.append(_fmt(qbve.get(float(t)), 4))
         qrows.append(row)
-    headers = ["象限", "N"] + [f"{m}（N / mean / min / P5）"
-                               for m in metrics] + \
-        [f"QBVE({float(t):g})" for t in thresholds]
+    headers = ["象限", "N"] + [
+        f"{m}（N / mean / min / P1 / P5"
+        + (" / harmonic_mean / harmonic_nonpositive" if m == "vmaf" else "")
+        + "）"
+        for m in metrics
+    ] + [f"QBVE({float(t):g})" for t in thresholds]
     return _md_table(headers, qrows)
 
 
@@ -1738,11 +1797,17 @@ def build_report_markdown(analysis: dict[str, Any],
     lines.extend(_review_command_lines(analysis["recheck"],
                                        markdown=True))
     if analysis.get("recheck_candidates"):
-        lines.append("\n候选事件依据：\n\n")
-        for ev in analysis["recheck_candidates"][:5]:
+        candidates_all = analysis["recheck_candidates"]
+        lines.append(
+            f"\n候选事件依据（完整事件池共 {len(candidates_all)} 个，按当前排序；"
+            "不受 `--top-n` 榜单截断限制，按此顺序跳过 `boundary_only`/`static_only` "
+            "后取 `recheck_count` 段，以下列前 5 个）：\n\n")
+        for ev in candidates_all[:5]:
             lines.append(
                 f"- {ev.get('event_id')} win_{ev.get('window_index')} "
                 f"primary={ev.get('primary_label')} "
+                f"boundary_only={ev.get('boundary_only')} "
+                f"static_only={ev.get('static_only')} "
                 f"min_vmaf={_fmt6(ev.get('min_vmaf'))} "
                 f"start={_fmt(ev.get('start_s'), 3)} end={_fmt(ev.get('end_s'), 3)}\n")
 
@@ -1778,17 +1843,23 @@ def build_report_markdown(analysis: dict[str, Any],
 def _review_command_lines(recheck: dict[str, Any],
                           *, markdown: bool = False) -> list[str]:
     lines: list[str] = []
+    placeholder = recheck.get("placeholder_warning")
     if markdown:
         lines.append(
             f"- 建议工作目录（独立 recheck 输出目录）：`{recheck.get('recommended_cwd')}`\n")
         lines.append(
             "- 复核命令仅生成与校验字符串；不自动执行 ffmpeg，不覆写原始 win_N.json；"
             "新 log 使用相对文件名。\n")
+        if placeholder:
+            lines.append(
+                f"- **占位路径提示**：{placeholder}。\n")
     else:
         lines.append(
             f"# 建议工作目录（独立 recheck 输出目录）：{recheck.get('recommended_cwd')}")
         lines.append(
             "# 复核命令仅生成与校验字符串；不自动执行 ffmpeg，不覆写原始 win_N.json。")
+        if placeholder:
+            lines.append(f"# 占位路径提示：{placeholder}")
         lines.append("")
     commands = recheck.get("commands") or []
     if not commands:
@@ -1807,10 +1878,14 @@ def _review_command_lines(recheck: dict[str, Any],
                      f"recheck_count={recheck.get('recheck_count')}；"
                      f"model={recheck.get('model')}。\n")
     for cmd in commands:
+        scope_label = (
+            "refine/local" if cmd.get("scope") == "refine_local"
+            else ("global/uniform" if cmd.get("scope") == "global_uniform"
+                  else str(cmd.get("scope"))))
         if markdown:
             lines.append(
                 f"\n### 9.{cmd['index']} 事件 {cmd['event_id']} "
-                f"（win_{cmd.get('window_index')}，区间 "
+                f"（win_{cmd.get('window_index')}，范围 {scope_label}，区间 "
                 f"{_fmt(cmd.get('start_s'), 3)}–{_fmt(cmd.get('end_s'), 3)}s）\n\n")
             lines.append(
                 f"- 事件依据：event_id={cmd['event_id']}，"
@@ -1819,6 +1894,8 @@ def _review_command_lines(recheck: dict[str, Any],
                 f"primary={cmd.get('event_primary_label')}，"
                 f"event_start={_fmt(cmd.get('event_start_s'), 3)}s，"
                 f"event_end={_fmt(cmd.get('event_end_s'), 3)}s。\n")
+            if placeholder:
+                lines.append(f"- **占位路径提示**：{placeholder}。\n")
             lines.append(
                 f"- 建议 cwd：`{recheck.get('recommended_cwd')}`；"
                 f"相对 VMAF log：`{cmd.get('vmaf_log_name')}`。\n\n")
@@ -1830,12 +1907,16 @@ def _review_command_lines(recheck: dict[str, Any],
             lines.append("辅助 ffprobe 时间网格核对：\n\n")
             lines.append(f"```powershell\n{cmd.get('ffprobe_command')}\n```\n")
         else:
-            lines.append(f"## {cmd['index']}. {cmd['event_id']} win_{cmd.get('window_index')}")
+            lines.append(
+                f"## {cmd['index']}. {cmd['event_id']} "
+                f"win_{cmd.get('window_index')} [{scope_label}]")
             lines.append(
                 f"# 事件依据: scope={cmd.get('scope')} "
                 f"min_vmaf={_fmt6(cmd.get('event_min_vmaf'))} "
                 f"primary={cmd.get('event_primary_label')} "
                 f"start={_fmt(cmd.get('start_s'), 3)} end={_fmt(cmd.get('end_s'), 3)}")
+            if placeholder:
+                lines.append(f"# 占位路径提示: {placeholder}")
             lines.append(f"cwd: {recheck.get('recommended_cwd')}")
             lines.append(f"A: {cmd.get('vmaf_command')}")
             lines.append(f"B: {cmd.get('mpdecimate_command')}")
@@ -1914,6 +1995,10 @@ def _write_metrics_json(analysis: dict[str, Any], out_dir: Path,
             "plan_present": analysis["loaded"]["plan_present"],
             "dist_path": analysis["dist_path"],
             "ref_path": analysis["ref_path"],
+            "dist_path_placeholder": bool(
+                analysis.get("dist_path_placeholder")),
+            "ref_path_placeholder": bool(
+                analysis.get("ref_path_placeholder")),
             "video_duration_s": analysis["video_duration_s"],
             "vmaf_model": analysis["model"],
         },
@@ -1950,6 +2035,10 @@ def _attach_recheck_dir(analysis: dict[str, Any], out_dir: Path,
         dist_path=analysis["dist_path"], ref_path=analysis["ref_path"],
         output_dir=recheck_dir, model=analysis["model"],
         config=diag_cfg, events=candidates)
+    _stamp_recheck_metadata(
+        analysis["recheck"], candidates,
+        bool(analysis.get("dist_path_placeholder")),
+        bool(analysis.get("ref_path_placeholder")))
 
 
 def process_single_batch(
@@ -1992,8 +2081,13 @@ def process_single_batch(
             analysis["loaded"]["logs"], analysis["diagnostics_by_window"])
         atomic_write_csv(out_dir / "frame_diagnostics.csv",
                          frame_headers, frame_rows)
+        present_fields: set[str] = set()
+        for log in analysis["loaded"]["logs"]:
+            for fr in log.frames:
+                present_fields.update(fr.canonical.keys())
         ev_headers, ev_rows = events_csv(analysis["events"],
-                                         diag_cfg.qbve_thresholds)
+                                         diag_cfg.qbve_thresholds,
+                                         present_fields=present_fields)
         atomic_write_csv(out_dir / "low_events.csv", ev_headers, ev_rows)
         atomic_write_text(
             out_dir / "review_commands.txt",
@@ -2390,6 +2484,8 @@ def _print_batch_terminal_summary(analysis: dict[str, Any],
                 print(f"  - {entry.get('name')} skipped: {entry.get('reason')}")
     print("复核命令（仅生成/校验，不执行 ffmpeg；完整见 review_commands.txt）:")
     recheck = analysis.get("recheck") or {}
+    if recheck.get("placeholder_warning"):
+        print(f"  ⚠ 占位路径提示: {recheck['placeholder_warning']}")
     for cmd in recheck.get("commands") or []:
         print(f"  [{cmd['index']}] {cmd['event_id']} "
               f"cwd={recheck.get('recommended_cwd')}")

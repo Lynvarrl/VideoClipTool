@@ -228,6 +228,10 @@ def test_single_batch_cli_outputs_and_integrity(tmp_path, capsys):
     positions = [report.index(t) for t in section_titles]
     assert positions == sorted(positions)
     assert "当前事件排序规则：`qbve`" in report
+    assert "QBVE(93)" in report
+    assert "P1=" in report
+    assert "harmonic_mean=" in report
+    assert "harmonic_nonpositive=" in report
     assert "win_0 #25" in report or "win_0 #30" in report
     assert "无法仅凭目前日志区分" in report or "对照帧" in report
     for banned in ("合格", "不合格", "纯码率崩坏", "纯算法误伤", "纯重复帧误伤"):
@@ -515,6 +519,161 @@ def test_cli_import_is_lazy_for_matplotlib():
     out = subprocess.run([sys.executable, "-c", code],
                          capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "False"
+
+
+# ---------------------------------------------------------------- 返修回归
+def _spaced_event_frames(static_count: int, normal_count: int,
+                         static_vmaf: float = 60.0,
+                         normal_vmaf: float = 70.0, step: int = 10):
+    """生成单窗交替低分事件帧（事件间有高分帧隔开，非边界）。"""
+    total = static_count + normal_count
+    last_low = 10 + max(0, total - 1) * step
+    frames_by_n = {n: _frame_tuple(n, 96.0)
+                   for n in range(0, last_low + 2 * step + 5, 5)}
+    n = 10
+    for _ in range(static_count):
+        frames_by_n[n] = _frame_tuple(
+            n, static_vmaf, psnr=60.0, motion2=0.1, sad=0.1,
+            adm2=0.99, vif0=0.80)
+        n += step
+    for _ in range(normal_count):
+        frames_by_n[n] = _frame_tuple(
+            n, normal_vmaf, psnr=30.0, motion2=8.0, sad=1.0,
+            adm2=0.93, vif0=0.35)
+        n += step
+    return [frames_by_n[k] for k in sorted(frames_by_n)]
+
+
+def test_recheck_pool_ignores_static_top_and_top_n_truncation(tmp_path):
+    frames = _spaced_event_frames(12, 8)
+    batch = make_batch(tmp_path, "static_top", [
+        {"index": 0, "start_s": 0.0, "dur_s": 10.0, "refine": False,
+         "frames": frames},
+    ], duration=100.0)
+    out = tmp_path / "static_top_out"
+    code = cli.main([
+        "--batch", str(batch), "--video-fps", "60/1",
+        "--output-dir", str(out), "--top-n", "10",
+        "--recheck-count", "3", "--event-threshold", "93",
+    ])
+    assert code == 0
+    metrics = json.loads((out / "quality_metrics.json").read_text(
+        encoding="utf-8"))
+    events = metrics["events"]
+    assert events["global_event_count"] == 20
+    top = events["global_top_events"]
+    assert len(top) == 10 and all(e["static_only"] for e in top)
+    cmds = metrics["recheck_commands"]["commands"]
+    assert len(cmds) == 3
+    by_id = {e["event_id"]: e for e in events["global_events"]}
+    for cmd in cmds:
+        ev = by_id[cmd["event_id"]]
+        assert ev["static_only"] is False
+        assert ev["boundary_only"] is False
+    skipped_reasons = [s["reason"]
+                       for s in metrics["recheck_commands"]["skipped_events"]]
+    assert skipped_reasons.count("static_only") >= 12
+    assert metrics["recheck_commands"]["candidate_pool_size"] == 20
+    report = (out / "quality_report.md").read_text(encoding="utf-8")
+    assert "不受 `--top-n` 榜单截断限制" in report
+
+
+def test_recheck_count_not_limited_by_top_n_when_all_events_qualified(tmp_path):
+    # step=210(60fps 下 3.5s) 大于 2*pad(3s)，复核段互不重叠合并
+    frames = _spaced_event_frames(0, 10, step=210)
+    batch = make_batch(tmp_path, "topn1", [
+        {"index": 0, "start_s": 0.0, "dur_s": 45.0, "refine": False,
+         "frames": frames},
+    ], duration=100.0)
+    out = tmp_path / "topn1_out"
+    code = cli.main([
+        "--batch", str(batch), "--video-fps", "60/1",
+        "--output-dir", str(out), "--top-n", "1",
+        "--recheck-count", "3", "--event-threshold", "93",
+    ])
+    assert code == 0
+    metrics = json.loads((out / "quality_metrics.json").read_text(
+        encoding="utf-8"))
+    assert len(metrics["events"]["global_top_events"]) == 1
+    cmds = metrics["recheck_commands"]["commands"]
+    assert len(cmds) == 3
+    assert len({c["event_id"] for c in cmds}) == 3
+    assert metrics["recheck_commands"]["candidate_pool_size"] == 10
+
+
+def test_partial_ssim_warning_and_zero_event_csv_header(tmp_path):
+    # 部分窗口缺 SSIM 告警
+    batch = make_batch(tmp_path, "partial_ssim", [
+        {"index": 0, "start_s": 10.0, "dur_s": 10.0, "refine": False,
+         "frames": _default_frames()},
+        {"index": 1, "start_s": 30.0, "dur_s": 10.0, "refine": False,
+         "frames": _default_frames()},
+    ])
+    (batch / "win_1_ssim.log").unlink()
+    out = tmp_path / "partial_ssim_out"
+    code = cli.main(["--batch", str(batch), "--video-fps", "60/1",
+                     "--output-dir", str(out)])
+    assert code == 0
+    metrics = json.loads((out / "quality_metrics.json").read_text(
+        encoding="utf-8"))
+    assert any("SSIM 仅覆盖部分窗口" in w for w in metrics["warnings"])
+    report = (out / "quality_report.md").read_text(encoding="utf-8")
+    assert "SSIM 仅覆盖部分窗口" in report
+
+    # 0 事件且无 SSIM：low_events.csv 表头只含实际存在字段
+    frames = [_frame_tuple(n, 96.0, psnr=42.0, motion2=None, sad=None,
+                           adm2=None, vif0=None)
+              for n in (0, 5, 10, 15, 20, 25, 30)]
+    batch2 = make_batch(tmp_path, "zero_event_no_ssim", [
+        {"index": 0, "start_s": 10.0, "dur_s": 10.0, "refine": False,
+         "frames": frames},
+    ], include_ssim=False)
+    out2 = tmp_path / "zero_event_out"
+    code2 = cli.main(["--batch", str(batch2), "--video-fps", "60/1",
+                      "--output-dir", str(out2)])
+    assert code2 == 0
+    header = (out2 / "low_events.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert "ssim_all_mean" not in header and "ssim_all_min" not in header
+    assert "psnr_y_mean" in header and "psnr_y_min" in header
+    assert "motion2_mean" not in header
+    assert "motion_sad_mean" not in header
+
+
+def test_placeholder_paths_are_marked_in_report_and_txt(tmp_path, capsys):
+    batch = make_batch(tmp_path, "no_paths", _basic_windows(),
+                       include_report=False, include_plan=False)
+    out = tmp_path / "no_paths_out"
+    code = cli.main(["--batch", str(batch), "--refine-indices", "20",
+                     "--video-fps", "60/1", "--output-dir", str(out),
+                     "--recheck-count", "1"])
+    assert code == 0
+    captured = capsys.readouterr().out
+    text = (out / "review_commands.txt").read_text(encoding="utf-8")
+    md = (out / "quality_report.md").read_text(encoding="utf-8")
+    assert "占位" in text and "占位" in md and "占位" in captured
+    assert "dist.mp4" in text and "ref.mp4" in text
+    metrics = json.loads((out / "quality_metrics.json").read_text(
+        encoding="utf-8"))
+    recheck = metrics["recheck_commands"]
+    assert recheck["placeholder_warning"]
+    assert recheck["commands"]
+    assert "dist.mp4" in recheck["commands"][0]["vmaf_command"]
+
+
+def test_refine_local_scope_label_in_command_titles(tmp_path):
+    batch = make_batch(tmp_path, "refine_title", _basic_windows())
+    out = tmp_path / "refine_title_out"
+    code = cli.main(["--batch", str(batch), "--refine-indices", "20",
+                     "--video-fps", "60/1", "--output-dir", str(out)])
+    assert code == 0
+    md = (out / "quality_report.md").read_text(encoding="utf-8")
+    text = (out / "review_commands.txt").read_text(encoding="utf-8")
+    heading_lines = [line for line in md.splitlines()
+                     if line.startswith("### 9.")]
+    assert any("范围 refine/local" in line for line in heading_lines)
+    txt_lines = [line for line in text.splitlines()
+                 if line.startswith("## ") and "w20_" in line]
+    assert txt_lines and all("[refine/local]" in line for line in txt_lines)
 
 
 # ---------------------------------------------------------------- 真实样本只读回归

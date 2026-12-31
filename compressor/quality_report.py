@@ -63,6 +63,7 @@ DEFAULT_PERIODIC_MIN_RATIO = 0.40
 DEFAULT_PERIODIC_TOP_K = 5
 DEFAULT_EVENT_GAP_FACTOR = 2.5
 DEFAULT_EVENT_SORT = "qbve"
+QBVE_SORT_THRESHOLD = 93.0
 DEFAULT_EVENT_TOP_N = 10
 DEFAULT_RECHECK_COUNT = 3
 DEFAULT_RECHECK_PAD_S = 1.5
@@ -90,7 +91,7 @@ EVENT_METRIC_KEYS: tuple[str, ...] = (
 )
 EVENT_SORT_MODES: tuple[str, ...] = ("qbve", "min", "duration", "time")
 EVENT_SORT_RULES: dict[str, str] = {
-    "qbve": "QBVE(T) 降序 → 最低 VMAF 升序 → duration_s 降序 → start_s 升序",
+    "qbve": "QBVE(93) 降序 → 最低 VMAF 升序 → duration_s 降序 → start_s 升序",
     "min": "最低 VMAF 升序 → duration_s 降序 → start_s 升序",
     "duration": "duration_s 降序 → 最低 VMAF 升序 → start_s 升序",
     "time": "全片 start_s 升序（window_index / frame_start 破平）",
@@ -560,7 +561,7 @@ def parse_vmaf_text(text: str, *, source_name: str = "",
             return log
         items = raw_frames
         raw_pooled = parsed.get("pooled_metrics")
-        pooled = raw_pooled if isinstance(raw_pooled, dict) and raw_pooled else None
+        pooled = raw_pooled if isinstance(raw_pooled, dict) else None
         log.version = str(parsed.get("version", "") or "")
         log.libvmaf_fps = _finite_number(parsed.get("fps"))
     else:
@@ -782,12 +783,43 @@ def attach_ssim(log: WindowLog, ssim_log: SsimLog) -> SsimJoin:
 
 
 def missing_ssim_warnings(logs: Sequence[WindowLog]) -> list[str]:
-    """所有窗口都没有 SSIM 日志时，只输出一次输入可用性告警。"""
+    """按 SSIM 覆盖范围输出输入可用性告警。
+
+    全部窗口无 SSIM 时只输出一次 NO_SSIM_WARNING；部分窗口有有效匹配时
+    明确列出覆盖窗口/样本数与缺失窗口，避免下游把子集池化误读为全量。
+    """
     if not logs:
         return []
-    if any(log.ssim_join is not None for log in logs):
+    covered: list[tuple[WindowLog, int]] = []
+    missing: list[WindowLog] = []
+    for log in logs:
+        join = log.ssim_join
+        matched = int(getattr(join, "matched", 0) or 0) if join is not None else 0
+        if join is not None and matched > 0:
+            covered.append((log, matched))
+        else:
+            missing.append(log)
+    if not covered:
+        return [NO_SSIM_WARNING]
+    if not missing:
         return []
-    return [NO_SSIM_WARNING]
+
+    def label(log: WindowLog) -> str:
+        if log.path:
+            return Path(str(log.path)).stem
+        return f"win_{log.index}"
+
+    covered_text = ", ".join(
+        f"{label(log)}({matched}/{len(log.frames)})"
+        for log, matched in covered)
+    missing_text = ", ".join(label(log) for log in missing)
+    total_matched = sum(m for _, m in covered)
+    total_base = sum(len(log.frames) for log in logs)
+    return [
+        f"SSIM 仅覆盖部分窗口：覆盖 {covered_text}；缺失/未匹配 {missing_text}；"
+        f"SSIM 相关统计仅按覆盖到的 {total_matched}/{total_base} 个评分点"
+        "子集池化，不代表全部窗口"
+    ]
 
 
 # ---------------------------------------------------------------- metadata
@@ -2235,6 +2267,10 @@ def _make_low_event(
         for fr in frames
         if diag_by_num[fr.frame_num]["attribution"] is not None
     }
+    qbve_values = qbve_table(frame_values, cfg.qbve_thresholds)
+    if QBVE_SORT_THRESHOLD not in qbve_values:
+        # 事件排序固定按 QBVE(93)；即使 --qbve-thresholds 未包含 93 也补齐。
+        qbve_values.update(qbve_table(frame_values, (QBVE_SORT_THRESHOLD,)))
     event_id = f"w{log.index}_e{event_index}"
     return {
         "event_id": event_id,
@@ -2256,7 +2292,7 @@ def _make_low_event(
         "rolling_1s_at_min": rolling_at_min,
         "rolling_1s_min": rolling_min,
         "rolling_1s_points_per_second": rpps,
-        "qbve": qbve_table(frame_values, cfg.qbve_thresholds),
+        "qbve": qbve_values,
         "metric_means": metric_means,
         "metric_mins": metric_mins,
         "motion2": motion2_stats,
@@ -2328,7 +2364,7 @@ def build_window_low_events(
 
 def sort_low_events(events: Sequence[dict[str, Any]],
                     sort_by: str = DEFAULT_EVENT_SORT,
-                    *, qbve_threshold: float = 93.0
+                    *, qbve_threshold: float = QBVE_SORT_THRESHOLD
                     ) -> list[dict[str, Any]]:
     if sort_by not in EVENT_SORT_MODES:
         raise ValueError(f"unsupported sort_by: {sort_by!r}")
@@ -2412,7 +2448,8 @@ def build_low_events(logs: Sequence[WindowLog],
         diag = _diagnostics_for_log(log, cfg, cache, video_fps)
         events = build_window_low_events(log, diag, cfg, video_fps=video_fps)
         ev_sorted = sort_low_events(
-            events, cfg.event_sort, qbve_threshold=cfg.qbve_thresholds[0])
+            events, cfg.event_sort,
+            qbve_threshold=QBVE_SORT_THRESHOLD)
         if log.refine:
             refine_local.append({
                 "window_index": log.index,
@@ -2428,7 +2465,7 @@ def build_low_events(logs: Sequence[WindowLog],
             global_events.extend(ev_sorted)
     global_events = sort_low_events(
         global_events, cfg.event_sort,
-        qbve_threshold=cfg.qbve_thresholds[0])
+        qbve_threshold=QBVE_SORT_THRESHOLD)
     return {
         "sort_by": cfg.event_sort,
         "sort_rule": EVENT_SORT_RULES[cfg.event_sort],

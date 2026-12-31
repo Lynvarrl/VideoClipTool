@@ -23,6 +23,14 @@
   仅生成校验字符串不执行 ffmpeg；win20 三重低谷把三点并集正常运动底线与各
   事件局部底线分栏呈现。新增可选依赖 `requirements-quality.txt` 与说明文档
   `docs/quality-report.md`，README 补充入口。
+  **验收返修**：复核命令候选池改用完整事件集，不再被 `--top-n` 榜单截断，
+  先剔除 `boundary_only`/`static_only` 后按 `recheck_count` 取段；部分窗口缺
+  SSIM 增加覆盖范围/子集池化告警，0 事件 `low_events.csv` 表头只输出实际存在
+  字段；报告四象限矩阵补齐 P1、VMAF 调和均值与非正值计数；`qbve` 排序固定
+  使用 `QBVE(93)` 并在规则/文档写明；缺真实 dist/ref 路径时在报告第 9 节、
+  `review_commands.txt` 与终端显式标注占位文件名；`pooled_metrics={}` 不再
+  误判 partial；复核小节标题补 `refine/local` / `global/uniform` 范围标识；
+  文档补齐 SAD spike 附加 `sad > Q3` 条件、退出码与趋势图分段说明。
 
 - **画质分析（帧率对齐评价）：内容探针点按画面活动度自适应选取**。固定 5 个
   百分比探针点可能整段落在静态 / 慢画面上，相邻源帧分辨不出。现先做一次

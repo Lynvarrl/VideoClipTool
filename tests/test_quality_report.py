@@ -334,7 +334,55 @@ def test_missing_ssim_warns_once_and_adds_no_ssim_fields(tmp_path):
         assert all("ssim_all" not in fr.canonical for fr in log.frames)
     ssim = qr.parse_ssim_text("n:1 Y:0.9 U:0.9 V:0.9 All:0.9\n")
     qr.attach_ssim(logs[0], ssim)
+    # 部分窗口缺 SSIM：明确告警覆盖范围与子集池化
+    partial = qr.missing_ssim_warnings(logs)
+    assert len(partial) == 1
+    assert "部分窗口" in partial[0]
+    assert "w0(1/2)" in partial[0] and "w1" in partial[0]
+    assert "1/4" in partial[0]
+    qr.attach_ssim(logs[1], ssim)
     assert qr.missing_ssim_warnings(logs) == []
+
+
+def test_pooled_metrics_empty_object_is_complete_not_partial(tmp_path):
+    text = _json_text([
+        (0, _metric(95.0)), (5, _metric(85.0)),
+    ], pooled={})
+    log = qr.parse_vmaf_text(text, source_name="win_0.json")
+    assert log.status == qr.STATUS_COMPLETE
+    assert log.missing_pooled is False
+    assert log.pooled_metrics == {}
+    stats = qr.window_basic_stats(log, include_rolling=False)
+    assert stats["quadrants"]["all_all"]["n_frames"] == 2
+    assert "vmaf" in stats["fields"]
+
+
+def test_qbve_sort_fixed_93_and_rule_text_mentions_93():
+    frames = [
+        (0, _metric(96.0, psnr_y=42.0, motion2=8.0, sad=1.0)),
+        (5, _metric(80.0, psnr_y=30.0, motion2=8.0, sad=1.0)),
+        (10, _metric(96.0, psnr_y=42.0, motion2=8.0, sad=1.0)),
+        (15, _metric(90.0, psnr_y=30.0, motion2=8.0, sad=1.0)),
+        (20, _metric(90.0, psnr_y=30.0, motion2=8.0, sad=1.0)),
+        (25, _metric(90.0, psnr_y=30.0, motion2=8.0, sad=1.0)),
+        (30, _metric(70.0, psnr_y=30.0, motion2=8.0, sad=1.0)),
+        (35, _metric(96.0, psnr_y=42.0, motion2=8.0, sad=1.0)),
+    ]
+    log = qr.parse_vmaf_text(_json_text(frames), source_name="win_0.json")
+    # 阈值列表不含 93：仍按 QBVE(93) 排序，规则文本写明 QBVE(93)。
+    cfg = qr.DiagConfig(qbve_thresholds=(72.0, 85.0), event_sort="qbve",
+                        event_threshold=93.0)
+    res = qr.build_low_events([log], cfg, video_fps=60.0)
+    events = res["global_events"]
+    assert len(events) == 2
+    for ev in events:
+        assert 93.0 in ev["qbve"]
+    # QBVE(93): frame5 单点=169 > 15..30 事件=139 → frame5 在前
+    # 若按 qbve_thresholds[0]=72 则相反（0 < 1），此断言可捕获回归。
+    assert events[0]["frame_start"] == 5
+    assert events[0]["qbve"][93.0] == pytest.approx(169.0)
+    assert events[1]["qbve"][93.0] == pytest.approx(139.0)
+    assert "QBVE(93)" in res["sort_rule"]
 
 
 # ============================================================ metadata

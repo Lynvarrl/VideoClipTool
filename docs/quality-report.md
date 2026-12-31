@@ -14,6 +14,11 @@
 pip install -r requirements-quality.txt
 ```
 
+> 注意：`python -m compressor.quality_report_cli` 启动时会先执行
+> `compressor/__init__.py`，该包初始化当前仍导入本机 PySide6 相关模块；
+> 因此即使核心统计只用标准库，CLI 运行环境仍需本机可导入 PySide6
+> （本次不改包初始化）。图表依赖 `matplotlib` 仅在真正画图时延迟导入。
+
 单批次（输出缺省 `<batch>\report_v2`）：
 
 ```powershell
@@ -68,8 +73,21 @@ python -m compressor.quality_report_cli `
   救援帧只进入局部输入诊断与告警，不进主排名；`invalid` 无有效帧。
 - **事件**：同一窗口内 `VMAF < event_threshold` 的相邻采样点聚合，遇到非低分点
   或相邻间隔超过 `2.5 × 该窗正间隔中位数` 切断；不跨窗口、不混 refine/partial。
-  `duration_s = span_s + subsample / video_fps`。排序规则固定记录在报告、
-  `quality_metrics.json`、`low_events.csv` 和终端摘要中。
+  `duration_s = span_s + subsample / video_fps`。`--event-sort qbve` 的排序键
+  固定使用 `QBVE(93)` 降序（即使 `--qbve-thresholds` 不含 93，也会为事件补齐
+  `QBVE(93)` 并按它排序），规则文本写明 `QBVE(93)`；其余排序规则固定记录在
+  报告、`quality_metrics.json`、`low_events.csv` 和终端摘要中。
+- **SAD spike**：同窗 SAD 样本取 nearest-rank `Q1/Q3`（`IQR = Q3 - Q1`），
+  阈值 `T = max(spike_min_sad（默认 1.0）, Q3 + 3 * IQR)`；判定条件为
+  `sad >= T` **且** `sad > Q3`。附加 `sad > Q3` 的原因是当 `IQR = 0`
+  （分布完全平坦，例如全窗 SAD 相同且偏高）时，`Q3 + 3 * 0 = Q3 <= sad`
+  会让阈值不高于全部样本、造成全员伪 spike；正常分散分布下
+  `Q3 + 3 * IQR >= Q3`，该附加条件与 `sad >= max(1.0, Q3 + 3 * IQR)` 等价。
+- **复核命令候选池**：使用完整事件集（全局 `global_events` 与各 refine/local
+  窗口全部 `events`）按当前排序规则合并，再跳过 `boundary_only` /
+  `static_only` 后取 `recheck_count` 段；不受 `--top-n` 榜单截断影响。
+  部分窗口缺 SSIM 时在告警中列出覆盖窗口、匹配样本数与缺失窗口，SSIM 相关
+  统计只按覆盖到的子集池化，不代表全部窗口。
 - **四象限**：`all_all` / `all_normal_motion` / `valid_all` /
   `valid_normal_motion` 的 N、均值、min、P1/P5、调和均值及 QBVE。
 - **运动分桶**：粗桶 `<1.0` / `>=1.0`；细桶 `[0,0.3)`、`[0.3,1.0)`、
@@ -104,7 +122,7 @@ python -m compressor.quality_report_cli `
 | `review_commands.txt` | A（subsample=1 VMAF）+ B（mpdecimate/showinfo）+ ffprobe 辅助命令 |
 | `input_integrity.json` | 开始前/结束后原始输入的 size / mtime_ns / SHA-256 对比 |
 | `charts\chart_manifest.json` | 每张图的 generated/skipped 状态、跳过原因与字体告警 |
-| `charts\trend_overview.png` | 全片双层趋势（上层 VMAF + 1s 滑窗均值 + 93/85/72 参考线；下层 PSNR-Y、motion2、SAD；refine/静帧底色、前向/后向 marker、首尾边界独立符号、窗口间断线） |
+| `charts\trend_overview.png` | 全片双层趋势（上层 VMAF + 1s 滑窗均值 + 93/85/72 参考线；下层 PSNR-Y、motion2、SAD；refine/静帧底色、前向/后向 marker、首尾边界独立符号、按窗口分段绘制且窗口之间不连线） |
 | `charts\trend_win_XX.png` | Top 事件所在窗 + 指定回归窗 15/20/21 |
 | `charts\ecdf.png` | 全局 ECDF：全量淡色参考 + 原始有效（剔静帧）+ 再剔低 motion2/边界（保留正常运动） |
 | `charts\motion_buckets.png` | 全局运动分桶：N/占比、VMAF mean/P5、存在 PSNR-Y 时的 PSNR 子图 |
@@ -132,8 +150,8 @@ python -m compressor.quality_report_cli `
 | 退出码 | 含义 | 落盘 |
 | --- | --- | --- |
 | `0` | 成功（partial/invalid/缺 SSIM 等仅作为告警继续） | 正常报告与输出 |
-| `2` | 参数/路径/--batch/输出目录用法错误 | 终端 stderr |
-| `3` | 完全无可用数据（没有任何含 vmaf 的有效评分点） | `quality_report_error.json`、简明 `quality_report.md`、`input_integrity.json` |
+| `2` | CLI 参数/用法错误（如缺少必填参数、`--batch` 语法错误、多批次未给 `--output-dir`、`--refine-indices` 语法错误） | 终端 stderr |
+| `3` | 完全无可用数据（`--batch` 目录不存在、无窗口日志，或没有任何含 vmaf 的有效评分点） | `quality_report_error.json`、简明 `quality_report.md`、`input_integrity.json` |
 | `4` | 原始输入完整性核对失败 | 报告 + `input_integrity.json`（`ok=false`）及 changed/added/removed 明细 |
 | `5` | 输出写入失败 | stderr + 尽力写入 `quality_report_error.json` |
 
@@ -149,3 +167,8 @@ python -m compressor.quality_report_cli `
 - B：原片 `mpdecimate,showinfo` 相邻帧差筛查（stderr 重定向到新 log），只作
   筛查线索，不能当作精确复制证明。
 - 辅助：`ffprobe` 读取区间 `pts_time` 到新 csv，用于核对时间网格。
+- 报告第 9 节与 `review_commands.txt` 的小节标题显式标注 `refine/local` /
+  `global/uniform` 范围；连接旧 `report.json`/`plan.json` 都找不到 dist/ref
+  路径时仍会生成命令，但会在第 9 节、`review_commands.txt` 头部与每条命令旁
+  及终端显式标注 `dist.mp4`/`ref.mp4` 为占位文件名，执行前必须替换为真实路径。
+  `--qbve-thresholds` 未包含 93 时事件排序仍固定按 `QBVE(93)` 计算。
