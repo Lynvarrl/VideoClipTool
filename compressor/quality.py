@@ -31,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 
+from . import quality_report as qr
 from . import quality_sampling as qs
 from . import runlog
 from .media import probe_media
@@ -937,16 +938,12 @@ def parse_framecrc_pts(text: str) -> list[float]:
 
 
 def load_vmaf_frames(path: str) -> list[tuple[int, float]]:
-    """按需读取逐帧 (frameNum, vmaf)。仅供曲线/低分区间使用，不放进结果对象。"""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    frames: list[tuple[int, float]] = []
-    for fr in data.get("frames") or []:
-        metrics = fr.get("metrics") or {}
-        if "vmaf" not in metrics:
-            continue
-        frames.append((int(fr.get("frameNum", len(frames))),
-                       float(metrics["vmaf"])))
-    return frames
+    """按需读取逐帧 (frameNum, vmaf)。仅供曲线/低分区间使用，不放进结果对象。
+
+    经 `quality_report` 安全解析：语法完整但缺 pooled 的 partial 仍返回已解析
+    帧；无法救援的 invalid 按旧行为抛 ValueError。
+    """
+    return qr.load_vmaf_frames_safe(path)
 
 
 def parse_vmaf_json(path: str, model: str = DEFAULT_MODEL,
@@ -956,46 +953,68 @@ def parse_vmaf_json(path: str, model: str = DEFAULT_MODEL,
 
     注意：JSON 顶层的 `fps` 是 libvmaf 内部处理速率，**不是视频帧率**，
     时间点换算必须用参考流规格里的帧率。窗口模式下 `frameNum` 是窗口内局部序号。
+
+    安全解析：完整 JSON 为 complete；截断可救援或缺/损 `pooled_metrics`
+    为 partial（汇总带 `partial=True` 元数据，调用方不得纳入全局统计）；
+    完全不可解析抛 ValueError。
     """
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    frames = load_vmaf_frames(path)
-    pooled = (data.get("pooled_metrics") or {})
-    vmaf_pool = pooled.get("vmaf") or {}
-    psnr_pool = pooled.get("psnr_y") or {}
+    log = qr.parse_vmaf_file(path)
+    if log.status == qr.STATUS_INVALID:
+        raise ValueError("；".join(log.warnings) or "VMAF JSON 无法解析")
+    frames = [(fr.frame_num, fr.canonical["vmaf"])
+              for fr in log.frames if fr.has_vmaf]
+    if not frames:
+        raise ValueError("VMAF JSON 中没有有效的 vmaf 评分点")
     values = [v for _, v in frames]
+    pooled = log.pooled_metrics if isinstance(log.pooled_metrics, dict) else {}
+    vmaf_pool = pooled.get("vmaf") if isinstance(pooled.get("vmaf"), dict) else {}
+    psnr_pool = pooled.get("psnr_y") if isinstance(pooled.get("psnr_y"), dict) else {}
+    frame_mean = sum(values) / len(values)
+    hmean, _n_pos, _n_nonpos = qr.harmonic_mean_rules(values)
+    frame_psnr = [fr.canonical["psnr_y"] for fr in log.frames
+                  if "psnr_y" in fr.canonical]
     summary = VmafSummary(
         model=model,
         n_subsample=int(n_subsample),
         frames_scored=len(frames),
-        mean=_to_float(vmaf_pool.get("mean"),
-                       sum(values) / len(values) if values else 0.0),
-        minimum=_to_float(vmaf_pool.get("min"), min(values) if values else 0.0),
-        maximum=_to_float(vmaf_pool.get("max"), max(values) if values else 0.0),
-        harmonic_mean=_to_float(vmaf_pool.get("harmonic_mean"),
-                                _to_float(vmaf_pool.get("mean"))),
+        mean=_to_float(vmaf_pool.get("mean"), frame_mean)
+        if vmaf_pool.get("mean") is not None else frame_mean,
+        minimum=_to_float(vmaf_pool.get("min"), min(values))
+        if vmaf_pool.get("min") is not None else min(values),
+        maximum=_to_float(vmaf_pool.get("max"), max(values))
+        if vmaf_pool.get("max") is not None else max(values),
+        harmonic_mean=(
+            _to_float(vmaf_pool.get("harmonic_mean"),
+                      _to_float(vmaf_pool.get("mean"), frame_mean))
+            if vmaf_pool else (hmean if hmean is not None else 0.0)),
         p5=percentile(values, 0.05),
-        psnr_y_mean=(_to_float(psnr_pool.get("mean"))
-                     if psnr_pool else None),
-        libvmaf_version=str(data.get("version", "") or ""),
+        psnr_y_mean=(
+            _to_float(psnr_pool.get("mean"))
+            if psnr_pool.get("mean") is not None
+            else (sum(frame_psnr) / len(frame_psnr) if frame_psnr else None)),
+        libvmaf_version=str(log.version or ""),
+        partial=(log.status == qr.STATUS_PARTIAL),
+        parse_status=log.status,
+        frame_num_first=log.first_frame_num,
+        frame_num_last=log.last_frame_num,
+        rescued_frames=len(frames) if log.rescued else 0,
+        duplicate_frames=log.duplicate_count,
+        nonfinite_values=log.nonfinite_count,
+        libvmaf_fps=log.libvmaf_fps,
+        available_fields=list(log.available_fields),
+        parse_warnings=list(log.warnings),
     )
     return summary, frames
 
 
 def parse_ssim_log(path: str) -> SsimSummary:
     """解析 ssim 的 stats_file（每行 `n:1 Y:.. U:.. V:.. All:.. (..)`）。"""
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
-    ys: list[float] = []
-    alls: list[float] = []
-    for line in text.splitlines():
-        m_all = re.search(r"All:([0-9.]+)", line)
-        if not m_all:
-            continue
-        alls.append(float(m_all.group(1)))
-        m_y = re.search(r"Y:([0-9.]+)", line)
-        if m_y:
-            ys.append(float(m_y.group(1)))
-    if not alls:
+    log = qr.parse_ssim_file(path)
+    rows = log.rows
+    if not rows:
         raise ValueError("SSIM 日志中没有可解析的帧数据")
+    ys = [r.y for r in rows if r.y is not None]
+    alls = [r.all for r in rows]
     return SsimSummary(frames=len(alls),
                        mean_all=sum(alls) / len(alls),
                        mean_y=sum(ys) / len(ys) if ys else 0.0,
@@ -1947,37 +1966,61 @@ def aggregate_windows(windows: list[WindowResult], fps: float, *,
     VMAF 逐帧数据从各窗口的原始 JSON 现读现算（不常驻内存），
     时间点换算成**绝对时间**（窗口起点 + 窗口内 frameNum / fps）。
 
+    **全局统计资格**：只纳入状态为 complete、非 refine、无重复 frameNum 的
+    窗口（按安全解析结果判定，partial / invalid / refine 窗口均排除）。
+    SSIM 全局摘要使用与 VMAF 同一组 eligible 窗口。全局最差帧排除窗口首尾
+    边界帧；低分区间仍不跨窗口合并。
+
     返回 ``(vmaf, ssim, worst_frames, low_intervals, low_stats)``。
-    低分区间**不跨窗口合并**——两个窗口之间没被评价的时间不能算进同一段。
     """
-    scored = [w for w in windows if w.vmaf is not None and w.raw_vmaf_path]
-    if not scored:
+    eligible: list[tuple[WindowResult, qr.WindowLog, list[tuple[int, float]]]] = []
+    for w in windows:
+        if w.vmaf is None or not w.raw_vmaf_path or w.refine:
+            continue
+        if getattr(w.vmaf, "partial", False) or getattr(
+                w.vmaf, "parse_status", "complete") != qr.STATUS_COMPLETE:
+            continue
+        try:
+            log = qr.parse_vmaf_file(w.raw_vmaf_path)
+        except OSError:
+            continue
+        if log.status != qr.STATUS_COMPLETE or log.anomalous:
+            continue
+        frames = [(fr.frame_num, fr.canonical["vmaf"], fr.is_boundary)
+                  for fr in log.frames if fr.has_vmaf]
+        if not frames:
+            continue
+        eligible.append((w, log, frames))
+
+    if not eligible:
         return None, None, [], [], {}
 
     values: list[float] = []
-    pooled: list[tuple[float, int, float]] = []
+    pooled: list[tuple[float, int, float, bool]] = []
     per_window: list[list[tuple[float, float]]] = []
-    psnr_num = 0.0
-    psnr_den = 0
+    psnr_values: list[float] = []
+    psnr_fallback_num = 0.0
+    psnr_fallback_den = 0
     version = ""
-    for w in scored:
-        try:
-            frames = load_vmaf_frames(w.raw_vmaf_path)
-        except (OSError, ValueError):
-            continue
+    field_counts: dict[str, int] = {}
+    for w, log, frames in eligible:
         win_frames: list[tuple[float, float]] = []
-        for num, score in frames:
+        for num, score, is_boundary in frames:
             values.append(score)
             abs_t = w.start_s + (num / fps if fps > 0 else 0.0)
-            pooled.append((abs_t, num, score))
+            pooled.append((abs_t, num, score, is_boundary))
             win_frames.append((abs_t, score))
+        psnr_values.extend(fr.canonical["psnr_y"] for fr in log.frames
+                           if "psnr_y" in fr.canonical)
+        for key in log.available_fields:
+            field_counts[key] = field_counts.get(key, 0) + 1
         per_window.append(win_frames)
         if w.vmaf is not None:
             version = version or w.vmaf.libvmaf_version
             if w.vmaf.psnr_y_mean is not None:
                 weight = max(1, w.vmaf.frames_scored)
-                psnr_num += w.vmaf.psnr_y_mean * weight
-                psnr_den += weight
+                psnr_fallback_num += w.vmaf.psnr_y_mean * weight
+                psnr_fallback_den += weight
 
     if not values:
         return None, None, [], [], {}
@@ -1985,6 +2028,16 @@ def aggregate_windows(windows: list[WindowResult], fps: float, *,
     positives = [v for v in values if v > 0]
     harmonic = (len(positives) / sum(1.0 / v for v in positives)
                 if positives else 0.0)
+    psnr_mean: float | None
+    if psnr_values:
+        psnr_mean = sum(psnr_values) / len(psnr_values)
+    elif psnr_fallback_den:
+        psnr_mean = psnr_fallback_num / psnr_fallback_den
+    else:
+        psnr_mean = None
+    available_fields = [k for k in qr.CANONICAL_ORDER if k in field_counts]
+    available_fields += sorted(k for k in field_counts
+                               if k not in qr.CANONICAL_ORDER)
     vmaf = VmafSummary(
         model=model,
         n_subsample=int(n_subsample),
@@ -1994,11 +2047,14 @@ def aggregate_windows(windows: list[WindowResult], fps: float, *,
         maximum=max(values),
         harmonic_mean=harmonic,
         p5=percentile(values, 0.05),
-        psnr_y_mean=(psnr_num / psnr_den if psnr_den else None),
+        psnr_y_mean=psnr_mean,
         libvmaf_version=version,
+        partial=False,
+        parse_status=qr.STATUS_COMPLETE,
+        available_fields=available_fields,
     )
 
-    ssim_windows = [w for w in windows if w.ssim is not None]
+    ssim_windows = [w for w, _log, _frames in eligible if w.ssim is not None]
     ssim: SsimSummary | None = None
     if ssim_windows:
         total = sum(max(1, w.ssim.frames) for w in ssim_windows)
@@ -2011,8 +2067,10 @@ def aggregate_windows(windows: list[WindowResult], fps: float, *,
             minimum_all=min(w.ssim.minimum_all for w in ssim_windows),
         )
 
-    ranked = sorted(pooled, key=lambda it: it[2])[:WORST_FRAME_COUNT]
-    worst = [WorstFrame(time_s=t, frame_num=n, score=s) for t, n, s in ranked]
+    # 全局最差帧：排除窗口首尾边界帧（边界效应会误导归因）
+    interior = [it for it in pooled if not it[3]]
+    ranked = sorted(interior, key=lambda it: it[2])[:WORST_FRAME_COUNT]
+    worst = [WorstFrame(time_s=t, frame_num=n, score=s) for t, n, s, _ in ranked]
 
     # 低分区间：阈值取全片中位数（跨窗口统一），区间不跨窗口
     threshold = low_threshold(values)
@@ -2803,6 +2861,9 @@ class QualityPipeline:
             win.verdict = "rejected"
             win.vmaf = None
             win.note = f"VMAF 解析失败：{e}"
+            warn_msg = f"窗口 {w.index} VMAF 解析失败（invalid）：{e}"
+            if warn_msg not in self.result.warnings:
+                self.result.warnings.append(warn_msg)
             runlog.log("quality", f"窗口 {w.index} VMAF 解析失败：{e}")
             return True
         ref: VideoSpec = self._data["ref_spec"]
@@ -2842,6 +2903,8 @@ class QualityPipeline:
             parts.append(f"未配对 {win.pairing.get('only_ref', 0) + win.pairing.get('only_dist', 0)} 帧")
         if win.refine:
             parts.append("加密采样")
+        if win.vmaf is not None and getattr(win.vmaf, "partial", False):
+            parts.append("VMAF 日志 partial（不进入全局统计）")
         return "；".join(parts)
 
     def _save_window(self, win: WindowResult) -> None:
@@ -2962,6 +3025,13 @@ class QualityPipeline:
         if result.ok:
             result.warnings.extend(self._data.get("verify_notes", []))
             result.warnings.extend(self._data.get("l1_notes", []))
+            for win in windows:
+                v = win.vmaf
+                if v is None:
+                    continue
+                for msg in (getattr(v, "parse_warnings", None) or []):
+                    if msg not in result.warnings:
+                        result.warnings.append(msg)
             if result.scaling:
                 side = ("成片上采样" if result.scaling["side"] == "dist"
                         else "原始下采样")

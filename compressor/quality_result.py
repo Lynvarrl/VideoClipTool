@@ -128,7 +128,11 @@ class PrecheckResult:
 
 @dataclass
 class VmafSummary:
-    """VMAF 汇总（逐帧数据在 raw_vmaf_path 指向的 JSON 里）。"""
+    """VMAF 汇总（逐帧数据在 raw_vmaf_path 指向的 JSON 里）。
+
+    以下解析元数据都带默认值，兼容旧版窗口 meta.json（缺字段时按
+    complete 的旧口径恢复）；这里不保存逐帧列表。
+    """
 
     model: str = ""
     n_subsample: int = 1
@@ -140,6 +144,19 @@ class VmafSummary:
     p5: float = 0.0
     psnr_y_mean: float | None = None
     libvmaf_version: str = ""
+    # 解析状态：complete / partial；partial 及异常窗口不进入全局统计
+    partial: bool = False
+    parse_status: str = "complete"
+    # 实际解析到的 frameNum 范围（截断救援时可能只是已救援片段）
+    frame_num_first: int | None = None
+    frame_num_last: int | None = None
+    rescued_frames: int = 0
+    duplicate_frames: int = 0
+    nonfinite_values: int = 0
+    # libvmaf 顶层处理速率（吞吐 fps），不是片源帧率
+    libvmaf_fps: float | None = None
+    available_fields: list[str] = field(default_factory=list)
+    parse_warnings: list[str] = field(default_factory=list)
 
 
 @dataclass

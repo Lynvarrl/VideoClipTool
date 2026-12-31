@@ -68,10 +68,13 @@ class WindowSpec:
 
     @classmethod
     def from_dict(cls, data: dict) -> "WindowSpec":
+        raw_refine = data.get("refine")
+        if raw_refine is None:
+            raw_refine = data.get("is_refine", False)
         return cls(index=int(data.get("index", 0)),
                    start_s=float(data.get("start_s", 0.0)),
                    dur_s=float(data.get("dur_s", 0.0)),
-                   refine=bool(data.get("refine", False)))
+                   refine=bool(raw_refine))
 
 
 # ---------------------------------------------------------------- 是否抽样

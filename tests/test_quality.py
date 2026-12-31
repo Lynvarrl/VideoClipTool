@@ -750,7 +750,10 @@ def test_aggregate_windows_uses_absolute_time(tmp_path):
         [win], 30.0, n_subsample=5, model="m")
     assert vmaf.mean == pytest.approx(80.0)
     assert vmaf.minimum == pytest.approx(70.0)
-    assert worst[0].time_s == pytest.approx(101.0)     # 100 + 30/30
+    # 该样本只有首尾两帧（frameNum 0 与 30，均为窗口边界）：按新口径
+    # 全局最差排行排除边界帧，因此为空；非边界帧的绝对时间换算见
+    # tests/test_quality_report.py 的兼容聚合用例。
+    assert worst == []
     assert ssim is None
     assert stats["total_frames"] == 2
     assert len(low) == 1 and low[0]["min"] == pytest.approx(70.0)
