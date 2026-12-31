@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -855,3 +857,868 @@ def test_sample_batch_readonly_regression():
     assert stats["total_frames"] == 4820
     assert worst and (worst[0].frame_num, round(worst[0].score, 6)) == (
         505, 70.137758)
+
+
+# ============================================================ B 阶段测试工具
+def _make_log(tmp_path, index, frames, *, start_s=0.0, dur_s=120.0,
+              video_fps="60/1", subsample=5, refine=False, pooled="default"):
+    """用合成 JSON 建 complete/partial 日志并补齐 B 阶段所需 metadata。"""
+    text = _json_text(frames, pooled=pooled)
+    log = qr.parse_vmaf_file(_write(tmp_path, f"win_{index}.json", text))
+    log.index = index
+    log.start_s = float(start_s)
+    log.dur_s = float(dur_s)
+    log.video_fps = qr.parse_rational(video_fps) or qr.DEFAULT_VIDEO_FPS
+    log.subsample = int(subsample)
+    log.refine = bool(refine)
+    log.refine_source = "test"
+    qr.apply_frame_flags(log, static_psnr=qr.DEFAULT_STATIC_PSNR,
+                         normal_motion2=qr.DEFAULT_NORMAL_MOTION2)
+    return log
+
+
+def _normal_frame(n, *, vmaf=96.0, psnr=36.0, adm=0.965, vif=0.54,
+                  motion2=5.0, sad=0.5):
+    return (n, _metric(vmaf, psnr_y=psnr, motion2=motion2, sad=sad,
+                       adm2=adm, vif0=vif))
+
+
+def _neighbor_window_frames(target_metric, *, target_num=300,
+                            low_comparator_vmaf=None):
+    """带正常运动参考分布与近邻对照的窗口；target 为低运动低分帧。"""
+    frames = [_normal_frame(0, psnr=30.0)]
+    far_psnr = [34.0, 34.5, 35.0, 35.5, 36.0, 36.5, 37.0, 37.5]
+    far_adm = [0.940, 0.946, 0.952, 0.958, 0.964, 0.970, 0.976, 0.982]
+    far_vif = [0.50, 0.51, 0.52, 0.53, 0.54, 0.55, 0.56, 0.57]
+    far_sad = [0.1, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    for i, n in enumerate(range(40, 200, 20)):
+        frames.append(_normal_frame(
+            n, psnr=far_psnr[i], adm=far_adm[i], vif=far_vif[i],
+            sad=far_sad[i]))
+    near = [(280, 35.2), (290, 35.6), (295, 36.0),
+            (305, 36.4), (310, 35.8), (320, 36.2)]
+    for n, psnr in near:
+        vmaf = 96.0
+        if low_comparator_vmaf is not None and n == 305:
+            vmaf = low_comparator_vmaf
+        frames.append(_normal_frame(
+            n, vmaf=vmaf, psnr=psnr, adm=0.965, vif=0.54))
+    frames.append((target_num, target_metric))
+    frames.append(_normal_frame(600, psnr=30.0))
+    return frames
+
+
+# ============================================================ 7.1 运动分桶
+def test_motion_buckets_coarse_fine_boundary_shares_and_metrics(tmp_path):
+    values = [0.0, 0.299, 0.3, 0.999, 1.0, 4.999, 5.0, 14.999, 15.0, 20.0]
+    frames = []
+    for i, m in enumerate(values):
+        frames.append((i * 5, _metric(
+            90.0 + i, psnr_y=30.0 + i, motion2=m,
+            adm2=0.90 + i * 0.005, vif0=0.50 + i * 0.01)))
+    log = _make_log(tmp_path, 0, frames)
+    # 附加 SSIM（按 1-based n=frameNum+1 对齐）
+    ssim_text = "\n".join(
+        f"n:{i * 5 + 1} Y:0.9 U:0.9 V:0.9 All:{0.80 + i * 0.01:.4f}"
+        for i in range(10)) + "\n"
+    qr.attach_ssim(log, qr.parse_ssim_text(ssim_text))
+    stats = qr.motion_bucket_stats(log.frames)
+    assert stats["n_total"] == 10
+    assert stats["n_missing_motion2"] == 0
+    assert stats["metrics_present"] == [
+        "vmaf", "psnr_y", "integer_adm2", "integer_vif_scale0", "ssim_all"]
+    coarse = {b["key"]: b for b in stats["coarse"]}
+    assert coarse["lt_1_0"]["n"] == 4
+    assert coarse["lt_1_0"]["share"] == pytest.approx(0.4)
+    assert coarse["ge_1_0"]["n"] == 6
+    assert coarse["ge_1_0"]["share"] == pytest.approx(0.6)
+    fine = {b["key"]: b for b in stats["fine"]}
+    assert [fine[k]["n"] for k in (
+        "0_0_lt_0_3", "0_3_lt_1_0", "1_0_lt_5_0",
+        "5_0_lt_15_0", "ge_15_0")] == [2, 2, 2, 2, 2]
+    assert all(fine[k]["share"] == pytest.approx(0.2) for k in fine)
+    first = fine["0_0_lt_0_3"]["metrics"]
+    assert first["vmaf"]["mean"] == pytest.approx(90.5)
+    assert first["vmaf"]["min"] == pytest.approx(90.0)
+    assert first["vmaf"]["p5"] == pytest.approx(90.0)
+    assert first["vmaf"]["harmonic_mean"] == pytest.approx(
+        2 / (1 / 90.0 + 1 / 91.0))
+    assert first["ssim_all"]["mean"] == pytest.approx(0.805)
+    assert fine["ge_15_0"]["metrics"]["psnr_y"]["min"] == pytest.approx(38.0)
+
+
+def test_global_motion_buckets_exclude_refine_and_partial(tmp_path):
+    g = _make_log(tmp_path, 0, [
+        (0, _metric(90, psnr_y=30, motion2=5.0)),
+        (5, _metric(91, psnr_y=31, motion2=0.1)),
+    ])
+    r = _make_log(tmp_path, 20, [
+        (0, _metric(80, psnr_y=30, motion2=0.0)),
+        (5, _metric(81, psnr_y=31, motion2=0.2)),
+    ], refine=True)
+    p = _make_log(tmp_path, 1, [
+        (0, _metric(70, psnr_y=30, motion2=0.0)),
+        (5, _metric(71, psnr_y=31, motion2=20.0)),
+    ], pooled=None)
+    assert p.status == qr.STATUS_PARTIAL
+    out = qr.global_motion_buckets([g, r, p])
+    assert out["eligible_window_indices"] == [0]
+    assert out["global"]["n_total"] == 2
+    coarse = {b["key"]: b["n"] for b in out["global"]["coarse"]}
+    assert coarse == {"lt_1_0": 1, "ge_1_0": 1}
+    assert len(out["refine_local"]) == 1
+    assert out["refine_local"][0]["window_index"] == 20
+    assert out["refine_local"][0]["refine"] is True
+    assert out["refine_local"][0]["stats"]["n_total"] == 2
+    assert any(e["window_index"] == 1 and e["status"] == "partial"
+               for e in out["excluded"])
+    assert any(e["window_index"] == 20 and "refine" in e["reason"]
+               for e in out["excluded"])
+
+
+# ============================================================ 7.2 重复方向 / 切镜
+def test_repeat_direction_forward_backward_unclassified_and_config(
+        tmp_path):
+    frames = [
+        (0, _metric(95, psnr_y=30, motion2=0.1, sad=0.1)),   # boundary
+        (5, _metric(95, psnr_y=60, motion2=0.1, sad=0.1)),   # static
+        (10, _metric(95, psnr_y=30, motion2=0.3, sad=0.1)),  # motion >= .3
+        (15, _metric(95, psnr_y=30, motion2=0.1, sad=0.1)),  # forward
+        (30, _metric(95, psnr_y=30, motion2=0.1, sad=0.3)),  # unclassified
+        (45, _metric(95, psnr_y=30, motion2=0.1, sad=1.0)),  # backward
+        (60, _metric(95, psnr_y=30, motion2=0.1, sad=0.9)),  # unclassified
+        (75, _metric(95, psnr_y=30, motion2=0.1)),           # missing sad
+        (90, _metric(95, psnr_y=30, motion2=5.0, sad=0.1)),
+        (95, _metric(95, psnr_y=30, motion2=5.0, sad=0.1)),  # boundary end
+    ]
+    log = _make_log(tmp_path, 0, frames)
+    out = qr.repeat_direction_analysis(log.frames)
+    assert out["forward_repeat_suspect_frames"] == [15]
+    assert out["backward_repeat_suspect_frames"] == [45]
+    assert out["low_motion_unclassified_frames"] == [30, 60, 75]
+    by_num = {d["frame_num"]: d for d in out["details"]}
+    assert by_num[75]["reason"] == "missing_motion_sad_score"
+    assert out["thresholds"]["repeat_motion2"] == pytest.approx(0.3)
+    # 可配置阈值：改变 sad 高位与 near-zero 边界
+    cfg = qr.DiagConfig(repeat_sad_near_zero=0.2,
+                        repeat_sad_high=0.8)
+    out2 = qr.repeat_direction_analysis(log.frames, cfg)
+    assert out2["forward_repeat_suspect_frames"] == [15]
+    assert out2["backward_repeat_suspect_frames"] == [45, 60]
+    # 可配置 repeat_motion2：motion2=0.3 也进入低运动分类
+    cfg3 = qr.DiagConfig(repeat_motion2=0.5)
+    label, _reason = qr.classify_repeat_frame(log.frames[2], cfg3)
+    assert label == "forward_repeat_suspect"
+
+
+def test_sad_spike_robust_threshold_prev_next_and_config(tmp_path):
+    sad_values = [0.0, 0.2, 0.1, 10.0, 0.3, 0.0, 0.2, 0.1]
+    frames = [
+        (5 * i, _metric(95.0, psnr_y=30.0, motion2=5.0, sad=sad))
+        for i, sad in enumerate(sad_values)
+    ]
+    log = _make_log(tmp_path, 0, frames)
+    out = qr.sad_spike_analysis(log.frames)
+    assert out["q1"] == pytest.approx(0.0)
+    assert out["q3"] == pytest.approx(0.2)
+    assert out["iqr"] == pytest.approx(0.2)
+    assert out["threshold"] == pytest.approx(1.0)
+    assert out["spike_frame_nums"] == [15]
+    spike = out["spikes"][0]
+    assert spike["sad"] == pytest.approx(10.0)
+    assert spike["threshold"] == pytest.approx(1.0)
+    assert spike["prev"]["frame_num"] == 10
+    assert spike["prev"]["motion_sad_score"] == pytest.approx(0.1)
+    assert spike["next"]["frame_num"] == 20
+    assert spike["next"]["motion_sad_score"] == pytest.approx(0.3)
+    # 可配置 robust IQR 乘数：阈值抬高后不误报
+    cfg = qr.DiagConfig(spike_iqr_mult=100.0)
+    out2 = qr.sad_spike_analysis(log.frames, cfg)
+    assert out2["threshold"] == pytest.approx(0.2 + 100 * 0.2)
+    assert out2["spike_frame_nums"] == []
+
+
+# ============================================================ 7.3 间距周期
+def _periodicity_frames(hit_nums, *, last_num=None):
+    hits = set(hit_nums)
+    if last_num is None:
+        last_num = max(hit_nums) + 5
+    frames = []
+    for n in sorted({0, last_num, *hit_nums}):
+        if n in hits:
+            frames.append((n, _metric(90.0, psnr_y=30.0,
+                                      motion2=0.1, sad=0.1)))
+        else:
+            frames.append((n, _metric(95.0, psnr_y=30.0,
+                                      motion2=5.0, sad=10.0)))
+    return frames
+
+
+def test_periodicity_15_frame_candidate_and_insufficient_evidence(tmp_path):
+    log_ok = _make_log(tmp_path, 0, _periodicity_frames([5, 20, 35, 50]))
+    out = qr.periodicity_analysis(log_ok.frames)
+    assert out["hit_frames"] == [5, 20, 35, 50]
+    assert out["hit_count"] == 4
+    assert out["intervals"] == [15, 15, 15]
+    assert out["distribution"] == [
+        {"interval": 15, "count": 3, "share": pytest.approx(1.0)}]
+    assert out["mode_interval"] == 15
+    assert out["mode_count"] == 3
+    assert out["mode_ratio"] == pytest.approx(1.0)
+    assert out["periodic_candidate"] is True
+    assert out["thresholds"]["min_hits"] == 4
+
+    # 命中点不足 4（即使间隔完全一致也不宣称周期）
+    log_short = _make_log(tmp_path, 1, _periodicity_frames([5, 20, 35]))
+    out_short = qr.periodicity_analysis(log_short.frames)
+    assert out_short["hit_count"] == 3
+    assert out_short["mode_interval"] == 15
+    assert out_short["mode_count"] == 2
+    assert out_short["periodic_candidate"] is False
+
+    # 众数次数不足 3
+    log_two = _make_log(tmp_path, 2,
+                        _periodicity_frames([5, 20, 35, 45]))
+    out_two = qr.periodicity_analysis(log_two.frames)
+    assert out_two["hit_count"] == 4
+    assert out_two["mode_interval"] == 15
+    assert out_two["mode_count"] == 2
+    assert out_two["periodic_candidate"] is False
+
+    # 众数次数够 3 但占比 3/8=37.5% < 40%
+    log_low_ratio = _make_log(
+        tmp_path, 3,
+        _periodicity_frames([5, 20, 35, 50, 60, 70, 90, 115, 145],
+                            last_num=150))
+    out_ratio = qr.periodicity_analysis(log_low_ratio.frames)
+    assert out_ratio["intervals"] == [15, 15, 15, 10, 10, 20, 25, 30]
+    assert out_ratio["mode_interval"] == 15
+    assert out_ratio["mode_count"] == 3
+    assert out_ratio["mode_ratio"] == pytest.approx(3 / 8)
+    assert out_ratio["periodic_candidate"] is False
+    assert [d["interval"] for d in out_ratio["top_k"]][0] == 15
+
+
+def test_batch_periodicity_does_not_cross_windows(tmp_path):
+    w0 = _make_log(tmp_path, 0, _periodicity_frames([5, 20]))
+    w1 = _make_log(tmp_path, 1, _periodicity_frames([5, 20]))
+    out = qr.batch_periodicity([w0, w1])
+    assert [x["window_index"] for x in out] == [0, 1]
+    for entry in out:
+        assert entry["hit_count"] == 2
+        assert entry["intervals"] == [15]
+        assert entry["periodic_candidate"] is False
+
+
+# ============================================================ 7.4 邻帧对照
+def test_find_neighbors_limit_radius_similarity_and_sort(tmp_path):
+    frames = [_normal_frame(100, vmaf=95, psnr=35, adm=0.96, vif=0.54)]
+    # 12 个合法且距离递增的对照，最近 8 个应入选
+    for i, n in enumerate(range(305, 365, 5)):
+        frames.append(_normal_frame(
+            n, vmaf=94.0 + i * 0.1, psnr=35.0, adm=0.96, vif=0.54))
+    # 距离 80 源帧：60fps 下 1.25s=75 帧，超出半径，默认应排除
+    frames.append(_normal_frame(
+        380, vmaf=99, psnr=35.0, adm=0.96, vif=0.54))
+    # 只有一个指标相似（psnr），不得作为有效对照
+    frames.append(_normal_frame(
+        295, vmaf=99, psnr=35.0, adm=0.70, vif=0.20))
+    frames.append(_normal_frame(500, vmaf=95, psnr=35, adm=0.96, vif=0.54))
+    target = (300, _metric(80, psnr_y=35.0, motion2=0.1, sad=0.1,
+                           adm2=0.96, vif0=0.54))
+    frames.append(target)
+    log = _make_log(tmp_path, 0, frames)
+    target_fr = next(fr for fr in log.frames if fr.frame_num == 300)
+    out = qr.find_neighbors(target_fr, log.frames, Fraction(60, 1))
+    assert out["radius_frames"] == pytest.approx(75.0)
+    assert out["comparator_count"] == 8
+    assert out["comparator_frames"] == [
+        305, 310, 315, 320, 325, 330, 335, 340]
+    assert 380 not in out["comparator_frames"]
+    assert 295 not in out["comparator_frames"]
+    assert all(c["similarity_count"] >= 2 for c in out["comparators"])
+    assert out["insufficient_neighbor_evidence"] is False
+    # 30fps 时半径 37.5 源帧，距离 40 的候选排除
+    out30 = qr.find_neighbors(target_fr, log.frames, Fraction(30, 1))
+    assert out30["radius_frames"] == pytest.approx(37.5)
+    assert out30["comparator_frames"] == [305, 310, 315, 320, 325, 330, 335]
+
+
+def test_attribution_pure_motion_zero_penalty_and_baseline_separate(
+        tmp_path):
+    target = _metric(80.0, psnr_y=35.5, motion2=0.1, sad=0.1,
+                     adm2=0.965, vif0=0.54)
+    log = _make_log(tmp_path, 0,
+                    _neighbor_window_frames(target))
+    diag = qr.analyze_window_diagnostics(log)
+    entry = next(e for e in diag["frames"] if e["frame_num"] == 300)
+    attr = entry["attribution"]
+    assert attr["primary_label"] == "pure_motion_zero_penalty"
+    assert "forward_repeat_suspect" in attr["secondary_flags"]
+    nb = attr["neighbors"]
+    assert nb["insufficient_neighbor_evidence"] is False
+    assert nb["normal_motion_min"] == pytest.approx(96.0)
+    assert nb["normal_motion_median"] == pytest.approx(96.0)
+    assert nb["observed_min"] == pytest.approx(80.0)
+    assert nb["motion_penalty_delta"] == pytest.approx(16.0)
+    assert nb["normal_motion_min"] != nb["observed_min"]
+    assert [c["frame_num"] for c in nb["comparators"]] == [
+        295, 305, 290, 310, 280, 320]
+    # 公开 robust 规则与参考分布
+    rule = diag["normal_motion_reference"]["rule"]
+    assert rule["mad_scale"] == pytest.approx(1.4826)
+    assert rule["robust_sigma"] == pytest.approx(3.0)
+    ref_psnr = diag["normal_motion_reference"]["metrics"]["psnr_y"]
+    assert ref_psnr["robust_low"] == pytest.approx(
+        ref_psnr["median"]
+        - qr.DEFAULT_ROBUST_SIGMA * qr.DEFAULT_MAD_SCALE * ref_psnr["mad"])
+    # 正常运动帧本身不命中低 motion
+    assert entry["repeat_label"] == "forward_repeat_suspect"
+
+
+def test_attribution_double_overlay_low_comparator_and_pixel_drop(tmp_path):
+    # A：对照中已有真实低分正常运动帧（VMAF<93）→ double_overlay
+    target = _metric(70.0, psnr_y=35.5, motion2=0.1, sad=0.1,
+                     adm2=0.965, vif0=0.54)
+    log = _make_log(tmp_path, 0, _neighbor_window_frames(
+        target, low_comparator_vmaf=88.0))
+    diag = qr.analyze_window_diagnostics(log)
+    entry = next(e for e in diag["frames"] if e["frame_num"] == 300)
+    attr = entry["attribution"]
+    assert attr["primary_label"] == "double_overlay"
+    assert "forward_repeat_suspect" in attr["secondary_flags"]
+    nb = attr["neighbors"]
+    assert nb["normal_motion_min"] == pytest.approx(88.0)
+    assert nb["observed_min"] == pytest.approx(70.0)
+    assert nb["normal_motion_min"] != nb["observed_min"]
+
+    # B：对照全为高分，但像素明显低于对照中位数（psnr 容差 2.5 dB）
+    target_drop = _metric(70.0, psnr_y=29.0, motion2=0.1, sad=0.1,
+                          adm2=0.965, vif0=0.54)
+    log2 = _make_log(tmp_path, 1, _neighbor_window_frames(target_drop))
+    diag2 = qr.analyze_window_diagnostics(log2)
+    entry2 = next(e for e in diag2["frames"] if e["frame_num"] == 300)
+    attr2 = entry2["attribution"]
+    assert attr2["primary_label"] == "double_overlay"
+    assert "psnr_y" in attr2["comparator_pixel_drop"]
+    assert attr2["neighbors"]["insufficient_neighbor_evidence"] is False
+
+
+def test_attribution_five_labels_and_insufficient_neighbor_fallback(
+        tmp_path):
+    # 1) 低运动无有效对照 → low_motion_unresolved + insufficient 副标
+    no_neighbor_log = _make_log(tmp_path, 0, [
+        (0, _metric(95, psnr_y=30, motion2=5.0, sad=20.0)),
+        (300, _metric(80, psnr_y=30, motion2=0.1, sad=0.5,
+                      adm2=0.96, vif0=0.54)),
+        (600, _metric(95, psnr_y=30, motion2=5.0, sad=20.0)),
+    ])
+    diag = qr.analyze_window_diagnostics(no_neighbor_log)
+    entry = next(e for e in diag["frames"] if e["frame_num"] == 300)
+    attr = entry["attribution"]
+    assert attr["primary_label"] == "low_motion_unresolved"
+    assert "insufficient_neighbor_evidence" in attr["secondary_flags"]
+    assert "low_motion_unclassified" in attr["secondary_flags"]
+    assert attr["neighbors"]["normal_motion_min"] is None
+    assert attr["neighbors"]["motion_penalty_delta"] is None
+    assert attr["neighbors"]["observed_min"] == pytest.approx(80.0)
+
+    # 2) motion2 在 [0.3, 1.0) → low_motion_unresolved
+    moderate_log = _make_log(tmp_path, 1, [
+        (0, _metric(95, psnr_y=30, motion2=5.0, sad=20.0)),
+        (300, _metric(80, psnr_y=30, motion2=0.6, sad=0.1,
+                      adm2=0.96, vif0=0.54)),
+        (600, _metric(95, psnr_y=30, motion2=5.0, sad=20.0)),
+    ])
+    diag_m = qr.analyze_window_diagnostics(moderate_log)
+    attr_m = next(e for e in diag_m["frames"]
+                  if e["frame_num"] == 300)["attribution"]
+    assert attr_m["primary_label"] == "low_motion_unresolved"
+    assert attr_m["repeat_label"] is None
+
+    # 3) 正常运动且 >=2 项像素明显低于同窗参考 → true_compression_candidate
+    comp_frames = [_normal_frame(0, psnr=30.0)]
+    high_psnr = [41.0, 40.0, 41.5, 40.5, 41.0, 40.0, 40.8]
+    high_adm = [0.960, 0.965, 0.962, 0.964, 0.963, 0.961, 0.966]
+    high_vif = [0.550, 0.552, 0.548, 0.556, 0.550, 0.545, 0.553]
+    for i, n in enumerate(range(100, 240, 20)):
+        comp_frames.append(_normal_frame(
+            n, vmaf=95.0, psnr=high_psnr[i],
+            adm=high_adm[i], vif=high_vif[i]))
+    comp_frames.append(_normal_frame(
+        300, vmaf=60.0, psnr=25.0, adm=0.85, vif=0.30))
+    comp_frames.append(_normal_frame(600, psnr=30.0))
+    comp_log = _make_log(tmp_path, 2, comp_frames)
+    diag_c = qr.analyze_window_diagnostics(comp_log)
+    attr_c = next(e for e in diag_c["frames"]
+                  if e["frame_num"] == 300)["attribution"]
+    assert attr_c["primary_label"] == "true_compression_candidate"
+    assert attr_c["pixel_flags"]["below_reference_count"] >= 2
+
+    # 4) 正常运动但只有 1 项像素低于参考 → normal_motion_unresolved
+    target_one_low = _metric(80.0, psnr_y=30.0, motion2=5.0, sad=0.5,
+                             adm2=0.965, vif0=0.54)
+    log_n = _make_log(tmp_path, 3, _neighbor_window_frames(
+        target_one_low, target_num=300))
+    diag_n = qr.analyze_window_diagnostics(log_n)
+    attr_n = next(e for e in diag_n["frames"]
+                  if e["frame_num"] == 300)["attribution"]
+    assert attr_n["primary_label"] == "normal_motion_unresolved"
+
+    # 5) 低运动且像素明显大幅下跌（对照仍高分）→ double_overlay
+    # 已在上一个测试覆盖；这里补充纯低运动但 sad>=1 的后向副标可并存
+    target_back = _metric(80.0, psnr_y=35.5, motion2=0.1, sad=1.5,
+                          adm2=0.965, vif0=0.54)
+    log_b = _make_log(tmp_path, 4, _neighbor_window_frames(target_back))
+    diag_b = qr.analyze_window_diagnostics(log_b)
+    attr_b = next(e for e in diag_b["frames"]
+                  if e["frame_num"] == 300)["attribution"]
+    assert attr_b["primary_label"] == "pure_motion_zero_penalty"
+    assert "backward_repeat_suspect" in attr_b["secondary_flags"]
+
+
+def test_attribution_boundary_and_scene_change_priority_multilabel(
+        tmp_path):
+    # 边界优先于切镜/低运动：frame 0 同时为边界、SAD spike、低运动低分
+    frames = [
+        (0, _metric(70.0, psnr_y=30.0, motion2=0.1, sad=10.0,
+                    adm2=0.96, vif0=0.54)),
+    ]
+    for n in range(5, 40, 5):
+        frames.append((n, _metric(95.0, psnr_y=30.0, motion2=5.0,
+                                  sad=0.1, adm2=0.96, vif0=0.54)))
+    log = _make_log(tmp_path, 0, frames)
+    diag = qr.analyze_window_diagnostics(log)
+    attr0 = next(e for e in diag["frames"]
+                 if e["frame_num"] == 0)["attribution"]
+    assert attr0["primary_label"] == "window_boundary"
+    assert "window_boundary_start" in attr0["secondary_flags"]
+    assert "scene_change" in attr0["secondary_flags"]
+    assert "backward_repeat_suspect" not in attr0["secondary_flags"]
+
+    # 非边界 SAD spike：primary=scene_change，同时可并存 backward_repeat_suspect
+    frames2 = [(0, _metric(95.0, psnr_y=30.0, motion2=5.0, sad=0.1,
+                           adm2=0.96, vif0=0.54))]
+    for n in (5, 10):
+        frames2.append((n, _metric(95.0, psnr_y=30.0, motion2=5.0,
+                                   sad=0.1, adm2=0.96, vif0=0.54)))
+    frames2.append((15, _metric(70.0, psnr_y=30.0, motion2=0.1, sad=10.0,
+                                adm2=0.96, vif0=0.54)))
+    for n in (20, 25, 30, 35):
+        frames2.append((n, _metric(95.0, psnr_y=30.0, motion2=5.0,
+                                   sad=0.1, adm2=0.96, vif0=0.54)))
+    frames2.append((40, _metric(95.0, psnr_y=30.0, motion2=5.0, sad=0.1,
+                                adm2=0.96, vif0=0.54)))
+    log2 = _make_log(tmp_path, 1, frames2)
+    diag2 = qr.analyze_window_diagnostics(log2)
+    entry = next(e for e in diag2["frames"] if e["frame_num"] == 15)
+    assert entry["scene_change"] is True
+    attr = entry["attribution"]
+    assert attr["primary_label"] == "scene_change"
+    assert "scene_change" in attr["secondary_flags"]
+    assert "backward_repeat_suspect" in attr["secondary_flags"]
+
+
+# ============================================================ 8 连续低分事件
+def test_low_event_single_point_duration_fields_and_csv_row(tmp_path):
+    frames = [
+        (0, _metric(95.0, psnr_y=30.0, motion2=5.0, sad=20.0)),
+        (30, _metric(95.0, psnr_y=30.0, motion2=5.0, sad=20.0)),
+        (60, _metric(80.0, psnr_y=30.0, motion2=5.0, sad=20.0,
+                     adm2=0.96, vif0=0.54)),
+        (65, _metric(95.0, psnr_y=30.0, motion2=5.0, sad=20.0)),
+        (120, _metric(95.0, psnr_y=30.0, motion2=5.0, sad=20.0)),
+    ]
+    log = _make_log(tmp_path, 0, frames, start_s=100.0, dur_s=10.0)
+    res = qr.build_low_events([log])
+    assert res["sort_by"] == "qbve"
+    assert res["event_threshold"] == pytest.approx(93.0)
+    assert res["global_event_count"] == 1
+    ev = res["global_events"][0]
+    assert ev["window_index"] == 0
+    assert ev["scope"] == "global_uniform"
+    assert ev["is_refine"] is False
+    assert ev["global_eligible"] is True
+    assert ev["start_s"] == pytest.approx(100.0 + 60 / 60.0)
+    assert ev["end_s"] == pytest.approx(100.0 + 60 / 60.0)
+    assert ev["span_s"] == pytest.approx(0.0)
+    assert ev["duration_s"] == pytest.approx(5 / 60.0)
+    assert ev["frame_start"] == 60 and ev["frame_end"] == 60
+    assert ev["sample_count"] == 1
+    assert ev["min_vmaf"] == pytest.approx(80.0)
+    assert ev["observed_min"] == pytest.approx(80.0)
+    assert ev["worst_frame_num"] == 60
+    assert ev["qbve"][93.0] == pytest.approx(169.0)
+    assert ev["qbve"][85.0] == pytest.approx(25.0)
+    assert ev["qbve"][72.0] == pytest.approx(0.0)
+    assert "rolling_1s_at_min" in ev and "rolling_1s_min" in ev
+    assert ev["rolling_1s_at_min"] is not None
+    assert ev["rolling_1s_min"] is not None
+    assert ev["normal_motion_min"] is None or isinstance(
+        ev["normal_motion_min"], float)
+    assert "normal_motion_median" in ev
+    assert "motion_penalty_delta" in ev
+    assert "primary_label" in ev and "secondary_flags" in ev
+    assert "comparator_frames" in ev and "evidence_frames" in ev
+    assert "forward_repeat_suspect_count" in ev
+    assert "backward_repeat_suspect_count" in ev
+    assert "motion2" in ev and "motion_sad" in ev
+    assert "metric_means" in ev and "metric_mins" in ev
+    rows = qr.events_csv_rows(res)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["event_id"] == ev["event_id"]
+    assert row["scope"] == "global_uniform"
+    assert row["current_sort_by"] == "qbve"
+    assert row["qbve_93"] == pytest.approx(169.0)
+    assert row["span_s"] == pytest.approx(0.0)
+
+
+def test_low_event_breaks_on_nonlow_and_on_gap_not_cross_window(tmp_path):
+    # 非低分点切断
+    frames_break = [
+        (0, _metric(95.0)), (50, _metric(90.0)), (55, _metric(91.0)),
+        (60, _metric(94.0)), (65, _metric(88.0)), (70, _metric(95.0)),
+        (100, _metric(95.0)),
+    ]
+    log_break = _make_log(tmp_path, 0, frames_break)
+    evs = qr.build_low_events([log_break])["global_events"]
+    assert sorted((e["frame_start"], e["frame_end"]) for e in evs) == [
+        (50, 55), (65, 65)]
+    assert sorted(e["min_vmaf"] for e in evs) == pytest.approx(
+        [88.0, 90.0])
+
+    # 时间间隔 > 2.5×该窗正间隔中位数（中位数 5，阈值 12.5）→ 切断
+    frames_gap = [(0, _metric(95.0))]
+    for n in (5, 10, 15, 20, 25, 30):
+        frames_gap.append((n, _metric(95.0)))
+    frames_gap.extend([(50, _metric(90.0)), (55, _metric(91.0)),
+                       (100, _metric(88.0)), (105, _metric(95.0))])
+    log_gap = _make_log(tmp_path, 1, frames_gap)
+    evs_gap = qr.build_low_events([log_gap])["global_events"]
+    assert sorted((e["frame_start"], e["frame_end"]) for e in evs_gap) == [
+        (50, 55), (100, 100)]
+
+    # 不跨窗口、不混 uniform / refine、不吃 partial（即使时间完全相邻）
+    w0 = _make_log(tmp_path, 2, [
+        (0, _metric(95.0)), (55, _metric(80.0)), (60, _metric(95.0)),
+        (100, _metric(95.0)),
+    ], start_s=0.0, dur_s=10.0)
+    w1 = _make_log(tmp_path, 3, [
+        (0, _metric(95.0)), (5, _metric(82.0)), (10, _metric(95.0)),
+        (100, _metric(95.0)),
+    ], start_s=10.0, dur_s=10.0)
+    wr = _make_log(tmp_path, 20, [
+        (0, _metric(95.0)), (55, _metric(70.0)), (60, _metric(95.0)),
+        (100, _metric(95.0)),
+    ], start_s=0.0, dur_s=10.0, refine=True)
+    wp = _make_log(tmp_path, 4, [
+        (0, _metric(95.0)), (55, _metric(10.0)), (60, _metric(95.0)),
+        (100, _metric(95.0)),
+    ], start_s=0.0, dur_s=10.0, pooled=None)
+    assert wp.status == qr.STATUS_PARTIAL
+    res = qr.build_low_events([w0, w1, wr, wp])
+    assert res["global_window_indices"] == [2, 3]
+    assert res["refine_window_indices"] == [20]
+    assert res["global_event_count"] == 2
+    assert [e["window_index"] for e in res["global_events"]] == [2, 3]
+    assert all(e["is_refine"] is False for e in res["global_events"])
+    assert res["refine_local"][0]["window_index"] == 20
+    rev = res["refine_local"][0]["events"][0]
+    assert rev["scope"] == "refine_local"
+    assert rev["is_refine"] is True
+    assert rev["global_eligible"] is False
+    assert any(e["window_index"] == 4 and e["reason"] == "partial"
+               for e in res["excluded_windows"])
+    # refine 与全局同时间点不合并，且 CSV 同时包含两类
+    rows = qr.events_csv_rows(res)
+    assert len(rows) == 3
+    assert {r["scope"] for r in rows} == {"global_uniform", "refine_local"}
+
+
+def test_low_event_four_sorts_tiebreak_top_n_and_duration(tmp_path):
+    logs = [
+        _make_log(tmp_path, 0, [
+            (0, _metric(95.0)), (55, _metric(70.0)),
+            (60, _metric(95.0)), (100, _metric(95.0)),
+        ], start_s=30.0, dur_s=10.0),  # A: min70, dur 5/60, qbve529
+        _make_log(tmp_path, 1, [
+            (0, _metric(95.0)), (55, _metric(92.0)), (60, _metric(91.0)),
+            (65, _metric(95.0)), (100, _metric(95.0)),
+        ], start_s=10.0, dur_s=10.0),  # B: min91, dur 10/60, qbve2.5
+        _make_log(tmp_path, 2, [
+            (0, _metric(95.0)), (55, _metric(85.0)),
+            (60, _metric(95.0)), (100, _metric(95.0)),
+        ], start_s=20.0, dur_s=10.0),  # C: min85, dur 5/60, qbve64
+    ]
+    expected = {
+        "qbve": [0, 2, 1],
+        "min": [0, 2, 1],
+        "duration": [1, 0, 2],
+        "time": [1, 2, 0],
+    }
+    for mode in qr.EVENT_SORT_MODES:
+        cfg = qr.DiagConfig(event_sort=mode, event_top_n=2)
+        res = qr.build_low_events(logs, cfg)
+        assert res["sort_by"] == mode
+        assert res["sort_rule"] == qr.EVENT_SORT_RULES[mode]
+        assert res["global_sort_by"] == mode
+        assert res["global_event_count"] == 3
+        assert [e["window_index"] for e in res["global_events"]] == \
+            expected[mode]
+        assert len(res["global_top_events"]) == 2
+        rows = qr.events_csv_rows(res)
+        assert len(rows) == 3
+        assert all(r["current_sort_by"] == mode for r in rows)
+        assert all(r["current_sort_rule"] == qr.EVENT_SORT_RULES[mode]
+                   for r in rows)
+    # 单点 duration 定义：span=0 时 duration=subsample/video_fps
+    a = qr.build_low_events(logs[:1])["global_events"][0]
+    assert a["window_index"] == 0
+    assert a["span_s"] == pytest.approx(0.0)
+    assert a["duration_s"] == pytest.approx(5 / 60.0)
+    b = qr.build_low_events([logs[1]])["global_events"][0]
+    assert b["span_s"] == pytest.approx(5 / 60.0)
+    assert b["duration_s"] == pytest.approx(10 / 60.0)
+    # 手工事件验证 qbve 排序破平：最低分升序 → duration 降序 → start 升序
+    e1 = {"event_id": "e1", "window_index": 0, "start_s": 5.0,
+          "min_vmaf": 80.0, "duration_s": 1.0, "qbve": {93.0: 100.0}}
+    e2 = {"event_id": "e2", "window_index": 0, "start_s": 9.0,
+          "min_vmaf": 80.0, "duration_s": 2.0, "qbve": {93.0: 100.0}}
+    e3 = {"event_id": "e3", "window_index": 0, "start_s": 1.0,
+          "min_vmaf": 85.0, "duration_s": 5.0, "qbve": {93.0: 100.0}}
+    ordered = qr.sort_low_events([e1, e2, e3], "qbve")
+    assert [e["event_id"] for e in ordered] == ["e2", "e1", "e3"]
+    # min 排序破平：duration 降序
+    e4 = dict(e1, min_vmaf=70.0)
+    e5 = dict(e2, min_vmaf=70.0)
+    ordered_min = qr.sort_low_events([e4, e5], "min")
+    assert [e["event_id"] for e in ordered_min] == ["e2", "e1"]
+
+
+# ============================================================ 11.2 复核命令
+def test_recheck_commands_order_pad_clamp_logs_and_no_overwrite(tmp_path):
+    original = _write(tmp_path, "win_0.json", "ORIGINAL")
+    out_dir = tmp_path / "recheck_out"
+    events = [
+        {"event_id": "ev_boundary", "start_s": 100.0, "end_s": 101.0,
+         "boundary_only": True, "static_only": False},
+        {"event_id": "ev_static", "start_s": 120.0, "end_s": 121.0,
+         "boundary_only": False, "static_only": True},
+        {"event_id": "ev_zero", "window_index": 0, "scope": "global_uniform",
+         "start_s": 0.2, "end_s": 0.2, "min_vmaf": 70.0,
+         "primary_label": "double_overlay", "secondary_flags": ["x"],
+         "boundary_only": False, "static_only": False},
+        {"event_id": "ev_end", "window_index": 1, "scope": "global_uniform",
+         "start_s": 4099.8, "end_s": 4099.9, "min_vmaf": 72.0,
+         "primary_label": "scene_change", "secondary_flags": [],
+         "boundary_only": False, "static_only": False},
+        {"event_id": "ev_mid", "window_index": 2, "scope": "global_uniform",
+         "start_s": 2000.0, "end_s": 2010.0, "min_vmaf": 75.0,
+         "primary_label": "normal_motion_unresolved",
+         "secondary_flags": [], "boundary_only": False, "static_only": False},
+        {"event_id": "ev_mid_dup", "window_index": 3,
+         "scope": "global_uniform", "start_s": 2000.0, "end_s": 2010.0,
+         "min_vmaf": 76.0, "primary_label": "normal_motion_unresolved",
+         "secondary_flags": [], "boundary_only": False, "static_only": False},
+    ]
+    dist = r"C:\测试 素材\dist 成片.mp4"
+    ref = r"C:\测试 素材\ref 原片.mp4"
+    ffmpeg_bin = r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"
+    ffprobe_bin = r"C:\Program Files\ffmpeg\bin\ffprobe.exe"
+    res = qr.build_recheck_commands(
+        {"global_top_events": events},
+        video_duration_s=4100.0, dist_path=dist, ref_path=ref,
+        output_dir=out_dir, model="version=vmaf_v0.6.1",
+        ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+    assert res["recommended_cwd"] == str(out_dir)
+    assert res["command_count"] == 3
+    assert res["merged_candidates"] == 1
+    reasons = {s["event_id"]: s["reason"] for s in res["skipped_events"]}
+    assert reasons["ev_boundary"] == "boundary_only"
+    assert reasons["ev_static"] == "static_only"
+    assert reasons["ev_mid_dup"] == "fully_overlapped_merged"
+    cmds = res["commands"]
+    assert [c["event_id"] for c in cmds] == ["ev_zero", "ev_end", "ev_mid"]
+    # pad 1.5s + 两端 clamp 到 [0, 4100]
+    assert cmds[0]["start_s"] == pytest.approx(0.0)
+    assert cmds[0]["end_s"] == pytest.approx(1.7)
+    assert cmds[0]["duration_s"] == pytest.approx(1.7)
+    assert cmds[1]["start_s"] == pytest.approx(4098.3)
+    assert cmds[1]["end_s"] == pytest.approx(4100.0)
+    assert cmds[1]["duration_s"] == pytest.approx(1.7)
+    assert cmds[2]["start_s"] == pytest.approx(1998.5)
+    assert cmds[2]["end_s"] == pytest.approx(2011.5)
+    assert cmds[2]["duration_s"] == pytest.approx(13.0)
+    # 每段命令：dist 在前、ref 在后，同 -ss、同 -t，保留 model/psnr/n_subsample=1
+    for c in cmds:
+        argv = c["vmaf_argv"]
+        assert argv[0] == ffmpeg_bin
+        i_positions = [i for i, x in enumerate(argv) if x == "-i"]
+        assert len(i_positions) == 2
+        assert argv[i_positions[0] + 1] == dist
+        assert argv[i_positions[1] + 1] == ref
+        ss_values = [argv[i + 1] for i, x in enumerate(argv) if x == "-ss"]
+        assert len(ss_values) == 2 and ss_values[0] == ss_values[1]
+        assert ss_values[0] == f"{c['start_s']:.3f}"
+        t_idx = argv.index("-t")
+        assert argv[t_idx + 1] == f"{c['duration_s']:.3f}"
+        lavfi = argv[argv.index("-lavfi") + 1]
+        assert "[0:v][1:v]libvmaf=" in lavfi
+        assert ":n_subsample=1:" in lavfi
+        assert "model=version=vmaf_v0.6.1" in lavfi
+        assert "feature=name=psnr" in lavfi
+        assert "framestep" not in c["vmaf_command"].lower()
+        assert "framestep" not in lavfi.lower()
+        log_name = c["vmaf_log_name"]
+        qr.validate_relative_log_name(log_name)
+        assert not any(sep in log_name for sep in ("/", "\\", ":"))
+        assert not re.fullmatch(r"win_\d+\.json", log_name)
+        assert f"log_path={log_name}" in lavfi
+        assert dist in c["vmaf_command"] and ref in c["vmaf_command"]
+        # Windows 可复制字符串对带空格路径加双引号
+        assert f'"{dist}"' in c["vmaf_command"]
+        assert f'"{ref}"' in c["vmaf_command"]
+        # B 命令：mpdecimate + showinfo，stderr 导向相对新 log
+        mp = c["mpdecimate_command"]
+        assert "mpdecimate=" in mp and "showinfo" in mp
+        assert "2> " in mp and c["mpdecimate_log_name"] in mp
+        qr.validate_relative_log_name(c["mpdecimate_log_name"])
+        assert c["mpdecimate_log_name"] not in (log_name, "win_0.json")
+        # ffprobe 辅助命令检查时间网格，输出重定向到相对 csv log
+        assert "frame=pts_time" in c["ffprobe_command"]
+        assert c["ffprobe_argv"][c["ffprobe_argv"].index("-read_intervals") + 1] \
+            == f"{c['start_s']:.3f}%+{c['duration_s']:.3f}"
+        assert "> " in c["ffprobe_command"]
+        assert c["ffprobe_pts_log_name"] in c["ffprobe_command"]
+        assert c["event_basis"]["event_id"] == c["event_id"]
+    # 新 log 独立文件名互不重复；原 win_0.json 内容未变；不创建任何输出文件
+    all_logs = [c["vmaf_log_name"] for c in cmds] \
+        + [c["mpdecimate_log_name"] for c in cmds] \
+        + [c["ffprobe_pts_log_name"] for c in cmds]
+    assert len(all_logs) == len(set(all_logs))
+    assert original.read_text(encoding="utf-8") == "ORIGINAL"
+    assert not out_dir.exists()
+    # 空事件返回空命令列表
+    empty = qr.build_recheck_commands(
+        [], video_duration_s=100.0, dist_path=dist, ref_path=ref,
+        output_dir=out_dir)
+    assert empty["commands"] == []
+
+
+# ============================================================ B 真实样本只读回归
+def test_sample_batch_b_win20_attribution_events_readonly():
+    batch = (Path(__file__).resolve().parent.parent
+             / "data" / "quality" / "20261230-033749")
+    if not (batch / "win_0.json").is_file():
+        pytest.skip("指定样本批次不存在，跳过只读回归")
+    report = json.loads((batch / "report.json").read_text(encoding="utf-8"))
+    plan = json.loads((batch / "plan.json").read_text(encoding="utf-8"))
+    logs = []
+    for i in range(22):
+        log = qr.parse_vmaf_file(batch / f"win_{i}.json")
+        meta = json.loads(
+            (batch / f"win_{i}.meta.json").read_text(encoding="utf-8"))
+        qr.merge_window_metadata(
+            log, index=i, meta=meta,
+            report_entry=(report["windows"][i]
+                          if i < len(report.get("windows", [])) else None),
+            plan_entry=(plan["windows"][i]
+                        if i < len(plan.get("windows", [])) else None),
+            report_video_fps=(
+                report["precheck"]["ref"].get("avg_frame_rate") or "60/1"),
+            plan_subsample=plan.get("n_subsample"))
+        logs.append(log)
+    w20 = logs[20]
+    diag = qr.analyze_window_diagnostics(w20)
+    entries = {e["frame_num"]: e for e in diag["frames"]}
+    # 三个低谷：double_overlay + forward_repeat_suspect，且不是 scene_change
+    for n in (835, 875, 890):
+        entry = entries[n]
+        attr = entry["attribution"]
+        assert entry["is_low_score"] is True
+        assert entry["repeat_label"] == "forward_repeat_suspect"
+        assert entry["scene_change"] is False
+        assert attr["primary_label"] == "double_overlay"
+        assert "forward_repeat_suspect" in attr["secondary_flags"]
+        assert "scene_change" not in attr["secondary_flags"]
+        assert attr["neighbors"]["insufficient_neighbor_evidence"] is False
+        assert attr["neighbors"]["normal_motion_min"] is not None
+    # 正常运动对照：#840/#870/#880/#905 三点对照并集覆盖；#890 底线 85.094450
+    cmp835 = set(entries[835]["attribution"]["neighbors"]["comparator_frames"])
+    cmp875 = set(entries[875]["attribution"]["neighbors"]["comparator_frames"])
+    cmp890 = set(entries[890]["attribution"]["neighbors"]["comparator_frames"])
+    assert 840 in cmp835
+    assert 870 in cmp875 and 880 in cmp875
+    assert 880 in cmp890 and 905 in cmp890 and 870 in cmp890
+    assert {840, 870, 880, 905} <= (cmp835 | cmp875 | cmp890)
+    nb890 = entries[890]["attribution"]["neighbors"]
+    assert nb890["normal_motion_min"] == pytest.approx(
+        85.094450, abs=1e-5)
+    assert nb890["observed_min"] == pytest.approx(70.899383, abs=1e-5)
+    assert nb890["motion_penalty_delta"] == pytest.approx(
+        14.195067, abs=1e-5)
+    assert nb890["normal_motion_min"] != nb890["observed_min"]
+    c905 = next(c for c in nb890["comparators"] if c["frame_num"] == 905)
+    assert c905["vmaf"] == pytest.approx(85.094450, abs=1e-5)
+    # 正常运动参考帧 #840 / #870 / #880 / #905 均有实际值
+    for n in (840, 870, 880, 905):
+        fr = next(f for f in w20.frames if f.frame_num == n)
+        assert fr.canonical.get("vmaf") is not None
+        assert entries[n]["normal_motion"] is True
+    # 周期：win20 命中 48，主众数 15 帧仅 15/47=31.9%，不宣称周期
+    per20 = diag["periodicity"]
+    assert per20["hit_count"] == 48
+    assert per20["mode_interval"] == 15
+    assert per20["mode_count"] == 15
+    assert per20["mode_ratio"] == pytest.approx(15 / 47)
+    assert per20["periodic_candidate"] is False
+    # 事件：全局不含 refine 20/21；win20 refine 局部含三个低谷对应事件
+    ev_res = qr.build_low_events(logs)
+    assert ev_res["sort_by"] == "qbve"
+    assert ev_res["sort_rule"] == qr.EVENT_SORT_RULES["qbve"]
+    assert 20 not in ev_res["global_window_indices"]
+    assert 21 not in ev_res["global_window_indices"]
+    assert ev_res["refine_window_indices"] == [20, 21]
+    assert all(e["window_index"] not in (20, 21)
+               for e in ev_res["global_events"])
+    assert all(e["is_refine"] is False and e["global_eligible"] is True
+               for e in ev_res["global_events"])
+    block20 = next(b for b in ev_res["refine_local"]
+                   if b["window_index"] == 20)
+    assert block20["is_refine"] is True
+    ev835 = next(e for e in block20["events"]
+                 if e["frame_start"] <= 835 <= e["frame_end"])
+    ev875 = next(e for e in block20["events"]
+                 if e["frame_start"] <= 875 <= e["frame_end"])
+    ev890 = next(e for e in block20["events"]
+                 if e["frame_start"] <= 890 <= e["frame_end"])
+    assert ev835["worst_frame_num"] == 835
+    assert ev835["primary_label"] == "double_overlay"
+    assert "forward_repeat_suspect" in ev835["secondary_flags"]
+    assert ev835["normal_motion_min"] == pytest.approx(85.271654, abs=1e-5)
+    assert ev875["frame_start"] == 875 and ev875["frame_end"] == 875
+    assert ev875["worst_frame_num"] == 875
+    assert ev875["primary_label"] == "double_overlay"
+    assert ev875["secondary_flags"] and \
+        "forward_repeat_suspect" in ev875["secondary_flags"]
+    assert ev890["worst_frame_num"] == 890
+    assert ev890["frame_start"] == 885 and ev890["frame_end"] == 895
+    assert ev890["primary_label"] == "double_overlay"
+    assert "forward_repeat_suspect" in ev890["secondary_flags"]
+    assert ev890["normal_motion_min"] == pytest.approx(
+        85.094450, abs=1e-5)
+    assert ev890["observed_min"] == pytest.approx(
+        70.899383, abs=1e-5)
+    assert 905 in ev890["comparator_frames"]
+    assert ev890["normal_motion_min"] != ev890["observed_min"]
+    assert ev890["scope"] == "refine_local"
+    assert ev890["is_refine"] is True and ev890["global_eligible"] is False
+    # CSV 行覆盖全部全局与 refine 事件
+    rows = qr.events_csv_rows(ev_res)
+    total_events = ev_res["global_event_count"] + sum(
+        b["event_count"] for b in ev_res["refine_local"])
+    assert len(rows) == total_events
+    assert all(r["current_sort_by"] == "qbve" for r in rows)
+    assert any(r["scope"] == "refine_local" and r["window_index"] == 20
+               for r in rows)
