@@ -88,6 +88,7 @@
   `data/compressor_run.log`（超 512 KiB 自动轮转），`pythonw` 无控制台也能事后查证
 - **预设**：内置 7 个常用预设，可保存自己的配置；输出路径绝不与输入相同，同名自动加序号
 - 预设与上次配置保存在 `data/`（可用环境变量 `VIDEOCLIP_DATA_DIR` 改到别处；首次运行若配置了 `VIDEOCLIP_LEGACY_DIR` 或项目同级存在 `FFmpeg压片工具` 目录，会从中复制缺失配置，不删原件）
+- **离线画质诊断报告 CLI（v2）**：对已有画质窗口日志生成 `quality_report.md`、`quality_metrics.json`、逐帧诊断 CSV、低分事件 CSV、复核命令文本、原始输入 hash 核对与离线图表；支持多 CQ 对比（`--batch LABEL=PATH` 可重复）。不执行 ffmpeg、不改原始日志；核心统计只用标准库，图表按需安装 `requirements-quality.txt`。用法与口径见 [`docs/quality-report.md`](docs/quality-report.md)
 
 > 压缩页的媒体探测字段（体积、总码率、逐条音轨码率）与剪辑侧口径不同，
 > 两套 ffprobe 解析各自独立，互不牵动。

@@ -6,6 +6,24 @@
 
 ### 新增（Added）
 
+- **画质日志离线诊断、统计、图表与复核命令报告 CLI（v2）**。新增
+  `compressor/quality_report_cli.py` 与延迟导入 matplotlib（Agg）的
+  `compressor/quality_charts.py`：`--batch LABEL=PATH` 可重复（纯目录自动取
+  label，兼容中文/空格与 Windows 盘符路径），单批次缺省输出
+  `<batch>\report_v2`，多批次输出每 label 子目录 + `comparison.md/json` 与
+  ECDF/运动分桶对比图。单批次产出 `quality_report.md`、`quality_metrics.json`
+  （schema 2.0）、`frame_diagnostics.csv`、`low_events.csv`、
+  `review_commands.txt`、`input_integrity.json` 与 `charts\`（总览趋势、Top
+  事件及回归窗 15/20/21 趋势、ECDF、运动分桶）；缺字段/缺 SSIM 跳过对应图并
+  在 manifest 写原因。开始前与结束后对 `win_*.json` / meta / SSIM / plan /
+  旧 `report.*` 做 size/mtime_ns/SHA-256 核对，输出同目录临时文件原子替换，
+  不覆写旧报告；退出码区分用法错误 2、完全无可用数据 3、完整性不符 4、输出
+  写入失败 5。复核命令接入报告/`review_commands.txt`/终端（dist 前 ref 后、
+  `n_subsample=1`、相对 log、独立 `recheck` 目录、不指向原 `win_N.json`），
+  仅生成校验字符串不执行 ffmpeg；win20 三重低谷把三点并集正常运动底线与各
+  事件局部底线分栏呈现。新增可选依赖 `requirements-quality.txt` 与说明文档
+  `docs/quality-report.md`，README 补充入口。
+
 - **画质分析（帧率对齐评价）：内容探针点按画面活动度自适应选取**。固定 5 个
   百分比探针点可能整段落在静态 / 慢画面上，相邻源帧分辨不出。现先做一次
   「关键帧活动度预扫」（`build_activity_scan_command`：`-skip_frame nokey` 只解

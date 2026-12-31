@@ -1,0 +1,3 @@
+# 可选依赖：仅离线画质诊断报告 CLI 的图表渲染需要。
+# 核心解析/统计/CLI 参数/CSV/JSON 仍只依赖 Python 标准库。
+matplotlib>=3.7
